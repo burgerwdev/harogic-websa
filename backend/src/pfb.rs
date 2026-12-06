@@ -125,7 +125,7 @@ impl Pfb {
     }
 
     fn grouped_history(&self) -> bool {
-        self.fir_kernel == 1 && self.avx2 && self.hop >= 8
+        self.fir_kernel == 1 && (self.avx2 || cfg!(target_arch = "aarch64")) && self.hop >= 8
     }
 
     fn fir_bank_baseline(&mut self, tmod: usize) {
@@ -141,12 +141,116 @@ impl Pfb {
                     h[0] * imag[0] + h[1] * imag[1] + h[2] * imag[2] + h[3] * imag[3],
                 )
             } else {
-                (
-                    super::narrow::dot(h, real, self.avx2),
-                    super::narrow::dot(h, imag, self.avx2),
-                )
+                super::narrow::dot_iq(h, real, imag, self.avx2)
             };
             self.fft_buffer[r] = Complex32::new(re, im);
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    unsafe fn fir_bank_neon(&mut self, tmod: usize) {
+        match self.taps_per_phase {
+            4 => self.fir_bank_neon_size::<4>(tmod),
+            8 => self.fir_bank_neon_size::<8>(tmod),
+            16 => self.fir_bank_neon_size::<16>(tmod),
+            _ => unreachable!("unsupported FIR tap count"),
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    unsafe fn fir_bank_neon_size<const TAPS: usize>(&mut self, tmod: usize) {
+        match self.m {
+            64 => self.fir_bank_neon_taps::<TAPS, 64>(tmod),
+            128 => self.fir_bank_neon_taps::<TAPS, 128>(tmod),
+            _ => self.fir_bank_neon_taps::<TAPS, 0>(tmod),
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    unsafe fn fir_bank_neon_taps<const TAPS: usize, const M: usize>(&mut self, tmod: usize) {
+        use std::arch::aarch64::*;
+        debug_assert!(self.hop >= 8);
+        let taps = TAPS;
+        let m = if M == 0 { self.m } else { M };
+        let row = ((self.input_samples - 1) >> m.trailing_zeros()) as usize;
+        for r in (0..m).step_by(8) {
+            let branch = (tmod + m - r) & (m - 1);
+            let oldest = (row + usize::from(r <= tmod)) & (taps - 1);
+            let start = oldest * m + m - 1 - branch;
+            let h = self.tap_group.as_ptr().add(r * taps);
+            let real = self.history_re.as_ptr().add(start);
+            let imag = self.history_im.as_ptr().add(start);
+            let (re0, re1, im0, im1) = if taps == 4 {
+                // The 4-tap baseline rounds each product before adding left to right.
+                let mut re0 = vdupq_n_f32(0.0);
+                let mut re1 = vdupq_n_f32(0.0);
+                let mut im0 = vdupq_n_f32(0.0);
+                let mut im1 = vdupq_n_f32(0.0);
+                for j in 0..4 {
+                    let c0 = vld1q_f32(h.add(j * 8));
+                    let c1 = vld1q_f32(h.add(j * 8 + 4));
+                    let rptr = real.add(j * m);
+                    let iptr = imag.add(j * m);
+                    let p_re0 = vmulq_f32(c0, vld1q_f32(rptr));
+                    let p_re1 = vmulq_f32(c1, vld1q_f32(rptr.add(4)));
+                    let p_im0 = vmulq_f32(c0, vld1q_f32(iptr));
+                    let p_im1 = vmulq_f32(c1, vld1q_f32(iptr.add(4)));
+                    if j == 0 {
+                        re0 = p_re0;
+                        re1 = p_re1;
+                        im0 = p_im0;
+                        im1 = p_im1;
+                    } else {
+                        re0 = vaddq_f32(re0, p_re0);
+                        re1 = vaddq_f32(re1, p_re1);
+                        im0 = vaddq_f32(im0, p_im0);
+                        im1 = vaddq_f32(im1, p_im1);
+                    }
+                }
+                (re0, re1, im0, im1)
+            } else {
+                // Preserve dot_iq_neon's four strided FMA sums and pairwise reduction.
+                let mut t_re0 = [vdupq_n_f32(0.0); 4];
+                let mut t_re1 = [vdupq_n_f32(0.0); 4];
+                let mut t_im0 = [vdupq_n_f32(0.0); 4];
+                let mut t_im1 = [vdupq_n_f32(0.0); 4];
+                for lane in 0..4 {
+                    let mut k = lane;
+                    let c0 = vld1q_f32(h.add(k * 8));
+                    let c1 = vld1q_f32(h.add(k * 8 + 4));
+                    let rptr = real.add(k * m);
+                    let iptr = imag.add(k * m);
+                    let mut ar0 = vmulq_f32(c0, vld1q_f32(rptr));
+                    let mut ar1 = vmulq_f32(c1, vld1q_f32(rptr.add(4)));
+                    let mut ai0 = vmulq_f32(c0, vld1q_f32(iptr));
+                    let mut ai1 = vmulq_f32(c1, vld1q_f32(iptr.add(4)));
+                    k += 4;
+                    while k < taps {
+                        let c0 = vld1q_f32(h.add(k * 8));
+                        let c1 = vld1q_f32(h.add(k * 8 + 4));
+                        let rptr = real.add(k * m);
+                        let iptr = imag.add(k * m);
+                        ar0 = vfmaq_f32(ar0, c0, vld1q_f32(rptr));
+                        ar1 = vfmaq_f32(ar1, c1, vld1q_f32(rptr.add(4)));
+                        ai0 = vfmaq_f32(ai0, c0, vld1q_f32(iptr));
+                        ai1 = vfmaq_f32(ai1, c1, vld1q_f32(iptr.add(4)));
+                        k += 4;
+                    }
+                    t_re0[lane] = ar0;
+                    t_re1[lane] = ar1;
+                    t_im0[lane] = ai0;
+                    t_im1[lane] = ai1;
+                }
+                (
+                    vaddq_f32(vaddq_f32(t_re0[0], t_re0[1]), vaddq_f32(t_re0[2], t_re0[3])),
+                    vaddq_f32(vaddq_f32(t_re1[0], t_re1[1]), vaddq_f32(t_re1[2], t_re1[3])),
+                    vaddq_f32(vaddq_f32(t_im0[0], t_im0[1]), vaddq_f32(t_im0[2], t_im0[3])),
+                    vaddq_f32(vaddq_f32(t_im1[0], t_im1[1]), vaddq_f32(t_im1[2], t_im1[3])),
+                )
+            };
+            let out = self.fft_buffer.as_mut_ptr().add(r).cast::<f32>();
+            vst2q_f32(out, float32x4x2_t(re0, im0));
+            vst2q_f32(out.add(8), float32x4x2_t(re1, im1));
         }
     }
 
@@ -241,6 +345,10 @@ impl Pfb {
                 unsafe {
                     self.write_history_avx2(index, &tail[2 * j..2 * (j + count)]);
                 }
+                #[cfg(target_arch = "aarch64")]
+                unsafe {
+                    self.write_history_neon(index, &tail[2 * j..2 * (j + count)]);
+                }
                 j += count;
             }
         } else {
@@ -294,6 +402,49 @@ impl Pfb {
         }
     }
 
+    #[cfg(target_arch = "aarch64")]
+    unsafe fn write_history_neon(&mut self, input_index: u64, iq: &[i16]) {
+        use std::arch::aarch64::*;
+        let branch = input_index as usize & (self.m - 1);
+        let row = (input_index >> self.m.trailing_zeros()) as usize & (self.taps_per_phase - 1);
+        let len = self.taps.len();
+        let end = row * self.m + self.m - branch;
+        let samples = iq.len() / 2;
+        debug_assert!(samples <= self.m - branch);
+        let hre = self.history_re.as_mut_ptr();
+        let him = self.history_im.as_mut_ptr();
+        let mut j = 0;
+        while j + 8 <= samples {
+            let pair = vld2q_s16(iq.as_ptr().add(2 * j));
+            let rrev = vrev64q_s16(pair.0);
+            let irev = vrev64q_s16(pair.1);
+            let r16 = vextq_s16::<4>(rrev, rrev);
+            let i16v = vextq_s16::<4>(irev, irev);
+            let r_lo = vcvtq_f32_s32(vmovl_s16(vget_low_s16(r16)));
+            let r_hi = vcvtq_f32_s32(vmovl_high_s16(r16));
+            let i_lo = vcvtq_f32_s32(vmovl_s16(vget_low_s16(i16v)));
+            let i_hi = vcvtq_f32_s32(vmovl_high_s16(i16v));
+            let base = end - j - 8;
+            vst1q_f32(hre.add(base), r_lo);
+            vst1q_f32(hre.add(base + 4), r_hi);
+            vst1q_f32(hre.add(base + len), r_lo);
+            vst1q_f32(hre.add(base + len + 4), r_hi);
+            vst1q_f32(him.add(base), i_lo);
+            vst1q_f32(him.add(base + 4), i_hi);
+            vst1q_f32(him.add(base + len), i_lo);
+            vst1q_f32(him.add(base + len + 4), i_hi);
+            j += 8;
+        }
+        while j < samples {
+            let base = end - j - 1;
+            self.history_re[base] = iq[2 * j] as f32;
+            self.history_re[base + len] = iq[2 * j] as f32;
+            self.history_im[base] = iq[2 * j + 1] as f32;
+            self.history_im[base + len] = iq[2 * j + 1] as f32;
+            j += 1;
+        }
+    }
+
     pub(crate) fn process(&mut self, iq: &[i16], bins: &[u32], out: &mut [f32]) -> usize {
         let mut groups = 0;
         let m_mask = self.m - 1;
@@ -308,6 +459,10 @@ impl Pfb {
                 #[cfg(target_arch = "x86_64")]
                 unsafe {
                     self.write_history_avx2(self.input_samples, chunk);
+                }
+                #[cfg(target_arch = "aarch64")]
+                unsafe {
+                    self.write_history_neon(self.input_samples, chunk);
                 }
             } else {
                 for (j, sample) in chunk.chunks_exact(2).enumerate() {
@@ -336,6 +491,10 @@ impl Pfb {
                     #[cfg(target_arch = "x86_64")]
                     unsafe {
                         self.fir_bank_avx2(tmod);
+                    }
+                    #[cfg(target_arch = "aarch64")]
+                    unsafe {
+                        self.fir_bank_neon(tmod);
                     }
                 } else {
                     self.fir_bank_baseline(tmod);
@@ -392,7 +551,7 @@ pub extern "C" fn pfb_open_kernel(fs: f64, oversample: u32, kernel: u32) -> *mut
     let Some(mut p) = Pfb::new(fs, oversample as usize) else {
         return std::ptr::null_mut();
     };
-    if !p.avx2 || !matches!(p.taps_per_phase, 4 | 8 | 16) {
+    if (!p.avx2 && !cfg!(target_arch = "aarch64")) || !matches!(p.taps_per_phase, 4 | 8 | 16) {
         return std::ptr::null_mut();
     }
     p.fir_kernel = 1;
@@ -409,7 +568,7 @@ pub extern "C" fn pfb_open_config(
     let Some(mut p) = Pfb::with_taps(fs, oversample as usize, taps_per_phase as usize) else {
         return std::ptr::null_mut();
     };
-    if kernel > 1 || (kernel == 1 && !p.avx2) {
+    if kernel > 1 || (kernel == 1 && !p.avx2 && !cfg!(target_arch = "aarch64")) {
         return std::ptr::null_mut();
     }
     p.fir_kernel = kernel as u8;
@@ -470,8 +629,11 @@ pub unsafe extern "C" fn pfb_diagnostics(
     let fft_avx = rustfft::FftPlannerAvx::<f32>::new().is_ok();
     #[cfg(not(target_arch = "x86_64"))]
     let fft_avx = false;
-    *simd = u32::from(p.grouped_history() || (p.avx2 && p.taps_per_phase % 8 == 0))
-        | (u32::from(fft_avx) << 1);
+    let fir_avx2 = p.avx2 && (p.grouped_history() || p.taps_per_phase % 8 == 0);
+    let fir_neon = cfg!(target_arch = "aarch64") && (p.grouped_history() || p.taps_per_phase >= 8);
+    *simd = u32::from(fir_avx2)
+        | (u32::from(fft_avx) << 1)
+        | (u32::from(fir_neon) << 2);
     0
 }
 
@@ -649,7 +811,7 @@ mod tests {
         for fs in [800_000.0, 4_000_000.0, 8_000_000.0, 31_250_000.0, 62_500_000.0] {
             for (oversample, taps) in [(2, 4), (2, 8), (2, 16), (4, 4)] {
                 let mut baseline = test_pfb(fs, oversample, taps);
-                if !baseline.avx2 {
+                if !baseline.avx2 && !cfg!(target_arch = "aarch64") {
                     continue;
                 }
                 assert!(pfb_open_kernel(fs, oversample as u32, 99).is_null());
@@ -736,7 +898,7 @@ mod tests {
             ((power / count as f64).sqrt(), max_phase_error as f64)
         }
         for fs in [31_250_000.0, 62_500_000.0] {
-            if !Pfb::new(fs, 2).unwrap().avx2 {
+            if !Pfb::new(fs, 2).unwrap().avx2 && !cfg!(target_arch = "aarch64") {
                 continue;
             }
             let out_rate = fs / super::super::narrow::channel_quantum(fs) as f64;
@@ -761,7 +923,7 @@ mod tests {
     #[test]
     fn reports_filter_geometry_and_selected_simd_path() {
         for (oversample, expected_taps, expected_phase) in [(2, 1024, 16), (4, 512, 4)] {
-            let p = Pfb::new(31_250_000.0, oversample).unwrap();
+            let mut p = Pfb::new(31_250_000.0, oversample).unwrap();
             let (mut taps, mut per_phase, mut simd) = (0, 0, 0);
             assert_eq!(
                 unsafe { pfb_diagnostics(&p, &mut taps, &mut per_phase, &mut simd) },
@@ -769,10 +931,24 @@ mod tests {
             );
             assert_eq!((taps, per_phase), (expected_taps, expected_phase));
             assert_eq!(simd & 1 != 0, oversample == 2 && p.avx2);
+            assert_eq!(
+                simd & 4 != 0,
+                cfg!(target_arch = "aarch64") && expected_phase >= 8
+            );
+            if p.avx2 || cfg!(target_arch = "aarch64") {
+                p.fir_kernel = 1;
+                assert_eq!(
+                    unsafe { pfb_diagnostics(&p, &mut taps, &mut per_phase, &mut simd) },
+                    0
+                );
+                assert_eq!(simd & 1 != 0, p.avx2);
+                assert_eq!(simd & 4 != 0, cfg!(target_arch = "aarch64"));
+            }
             println!(
-                "PFB {oversample}x: taps={taps}, per_phase={per_phase}, FIR AVX2={}, FFT AVX={}",
+                "PFB {oversample}x: taps={taps}, per_phase={per_phase}, FIR AVX2={}, FFT AVX={}, FIR NEON={}",
                 simd & 1 != 0,
-                simd & 2 != 0
+                simd & 2 != 0,
+                simd & 4 != 0
             );
         }
     }

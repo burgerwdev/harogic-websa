@@ -633,12 +633,20 @@ body.meas-mode #meas-panel .group-body { pointer-events: auto; opacity: 1; }
 .rail-items::-webkit-scrollbar { width: 0; height: 0; }
 .rail-item {
   display: flex; align-items: center; justify-content: center;
-  writing-mode: vertical-rl; text-orientation: mixed;
+  writing-mode: horizontal-tb;
   flex: 0 0 auto; box-sizing: border-box;
   padding: 6px 0; border-radius: 3px; border: 1px solid var(--card-border);
   background: var(--panel-2); color: var(--label);
   font-size: 10px; font-weight: bold; letter-spacing: 0.5px; line-height: normal;
   white-space: nowrap; cursor: pointer; user-select: none;
+}
+.rail-item.rail-item-cjk {
+  flex-direction: column;
+  letter-spacing: 0; line-height: 1.15;
+}
+.rail-item-vert {
+  writing-mode: vertical-rl; text-orientation: mixed;
+  display: block;
 }
 .rail-item:hover { color: var(--text); border-color: var(--text); background: var(--btn-hover); }
 .rail-item.active { color: var(--text); background: var(--head-bg); border-color: var(--input-border); }
@@ -1000,6 +1008,8 @@ input.ref-pending { border: 1px dashed #ffb300; }
 .ui-stacked .control-rail > .rail-toggle { width: 34px; }
 .ui-stacked .rail-items { flex-direction: row; min-width: 0; overflow-x: auto; overflow-y: hidden; }
 .ui-stacked .rail-item { writing-mode: horizontal-tb; padding: 4px 10px; }
+.ui-stacked .rail-item.rail-item-cjk { flex-direction: row; letter-spacing: 0.5px; line-height: normal; }
+.ui-stacked .rail-item-vert { writing-mode: horizontal-tb; }
   /* the collapsed toggle is absolutely placed for the vertical rail; in a row it is inline */
 .ui-stacked .control-rail.collapsed .rail-toggle { position: static; width: 34px; height: 22px; }
 /* Below this the marker table's five columns are the widest thing left; keep the table

@@ -37,8 +37,8 @@ static STOP: AtomicBool = AtomicBool::new(false);
 struct PollFd { fd: i32, events: i16, revents: i16 }
 unsafe extern "C" {
     fn poll(fds: *mut PollFd, count: usize, timeout: i32) -> i32;
-    fn mkfifo(path: *const i8, mode: u32) -> i32;
-    fn mkdtemp(template: *mut i8) -> *mut i8;
+    fn mkfifo(path: *const std::ffi::c_char, mode: u32) -> i32;
+    fn mkdtemp(template: *mut std::ffi::c_char) -> *mut std::ffi::c_char;
     fn prctl(option: i32, ...) -> i32;
     fn getppid() -> i32;
     fn kill(pid: i32, signal: i32) -> i32;

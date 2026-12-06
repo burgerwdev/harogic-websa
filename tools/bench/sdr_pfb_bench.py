@@ -154,6 +154,7 @@ def run(library: Path, fs: float, packets: int, repeats: int, raw: Path | None,
                 'requested_bins': wanted_bins, 'hop': hop.value,
                 'taps_total': taps.value, 'taps_per_phase': per_phase.value,
                 'fir_avx2_fma': bool(simd.value & 1), 'fft_avx': bool(simd.value & 2),
+                'fir_neon': bool(simd.value & 4),
                 'output_sps_per_bin': round(rate.value),
                 'group_delay_outputs': round(delay.value, 2),
             })

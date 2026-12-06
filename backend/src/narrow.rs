@@ -85,13 +85,41 @@ unsafe fn dot_avx2(a: &[f32], b: &[f32]) -> f32 {
     lanes.iter().sum()
 }
 
+#[cfg(target_arch = "aarch64")]
+unsafe fn dot_neon(a: &[f32], b: &[f32]) -> f32 {
+    use std::arch::aarch64::*;
+    let n = a.len().min(b.len());
+    let mut acc = vdupq_n_f32(0.0);
+    let mut k = 0;
+    while k + 4 <= n {
+        let va = vld1q_f32(a.as_ptr().add(k));
+        let vb = vld1q_f32(b.as_ptr().add(k));
+        acc = vfmaq_f32(acc, va, vb);
+        k += 4;
+    }
+    let mut sum = vaddvq_f32(acc);
+    while k < n {
+        sum += *a.get_unchecked(k) * *b.get_unchecked(k);
+        k += 1;
+    }
+    sum
+}
+
 pub(crate) fn dot(a: &[f32], b: &[f32], avx2: bool) -> f32 {
     #[cfg(target_arch = "x86_64")]
     if avx2 {
         return unsafe { dot_avx2(a, b) };
     }
-    let _ = avx2;
-    a.iter().zip(b).map(|(x, y)| x * y).sum()
+    #[cfg(target_arch = "aarch64")]
+    {
+        let _ = avx2;
+        return unsafe { dot_neon(a, b) };
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let _ = avx2;
+        a.iter().zip(b).map(|(x, y)| x * y).sum()
+    }
 }
 
 // I and Q use the same coefficients. Traverse both histories together so a
@@ -115,10 +143,43 @@ unsafe fn dot_iq_avx2(a: &[f32], re: &[f32], im: &[f32]) -> (f32, f32) {
     (r.iter().sum(), i.iter().sum())
 }
 
-fn dot_iq(a: &[f32], re: &[f32], im: &[f32], avx2: bool) -> (f32, f32) {
+#[cfg(target_arch = "aarch64")]
+unsafe fn dot_iq_neon(a: &[f32], re: &[f32], im: &[f32]) -> (f32, f32) {
+    use std::arch::aarch64::*;
+    let n = a.len().min(re.len()).min(im.len());
+    let mut acc_r = vdupq_n_f32(0.0);
+    let mut acc_i = vdupq_n_f32(0.0);
+    let mut k = 0;
+    while k + 4 <= n {
+        let vc = vld1q_f32(a.as_ptr().add(k));
+        acc_r = vfmaq_f32(acc_r, vc, vld1q_f32(re.as_ptr().add(k)));
+        acc_i = vfmaq_f32(acc_i, vc, vld1q_f32(im.as_ptr().add(k)));
+        k += 4;
+    }
+    let mut sr = vaddvq_f32(acc_r);
+    let mut si = vaddvq_f32(acc_i);
+    while k < n {
+        let c = *a.get_unchecked(k);
+        sr += c * *re.get_unchecked(k);
+        si += c * *im.get_unchecked(k);
+        k += 1;
+    }
+    (sr, si)
+}
+
+pub(crate) fn dot_iq(a: &[f32], re: &[f32], im: &[f32], avx2: bool) -> (f32, f32) {
     #[cfg(target_arch = "x86_64")]
     if avx2 { return unsafe { dot_iq_avx2(a, re, im) }; }
-    (dot(a, re, false), dot(a, im, false))
+    #[cfg(target_arch = "aarch64")]
+    {
+        let _ = avx2;
+        return unsafe { dot_iq_neon(a, re, im) };
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let _ = avx2;
+        (dot(a, re, false), dot(a, im, false))
+    }
 }
 
 pub(crate) fn bessel0(x: f64) -> f64 {
@@ -549,7 +610,8 @@ fn process_multistage<T: Copy + Into<f64>>(c: &mut Channel, iq: &[T], out: &mut 
     let mut produced = 0;
     let stages = c.stages.as_mut().unwrap();
     let direct_stages = stages.len() - usize::from(c.final_fft.is_some());
-    if direct_stages == 0 && c.wr == 1.0 && c.wi == 0.0 && c.re == 1.0 && c.im == 0.0 {
+    let zero_offset = c.wr == 1.0 && c.wi == 0.0 && c.re == 1.0 && c.im == 0.0;
+    if direct_stages == 0 && zero_offset {
         let frames = iq.len()/2;
         for (target, &sample) in out.iter_mut().zip(&iq[..2*frames]) { *target = sample.into() as f32; }
         c.final_fft.as_mut().unwrap().process(&mut out[..2*frames]);
@@ -557,6 +619,26 @@ fn process_multistage<T: Copy + Into<f64>>(c: &mut Channel, iq: &[T], out: &mut 
         c.input_samples += frames as u64;
         c.output_samples += frames as u64;
         return frames as i32;
+    }
+    if zero_offset {
+        let frames = iq.len() / 2;
+        for sample in iq.chunks_exact(2) {
+            let mut value = Some((sample[0].into() as f32, sample[1].into() as f32));
+            for stage in &mut stages[..direct_stages] {
+                let Some((re, im)) = value else { break; };
+                value = stage.push(re, im, c.avx2);
+            }
+            if let Some((re, im)) = value {
+                out[2 * produced] = re;
+                out[2 * produced + 1] = im;
+                produced += 1;
+            }
+        }
+        c.normalize = (c.normalize + frames) % 4096;
+        if let Some(filter) = &mut c.final_fft { filter.process(&mut out[..2 * produced]); }
+        c.input_samples += frames as u64;
+        c.output_samples += produced as u64;
+        return produced as i32;
     }
     for sample in iq.chunks_exact(2) {
         let (ir, ii): (f64, f64) = (sample[0].into(), sample[1].into());

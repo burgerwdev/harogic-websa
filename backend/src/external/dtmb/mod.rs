@@ -55,7 +55,7 @@ struct Session {
 }
 impl Session {
     fn new() -> Self {
-        Self { data: Mutex::new(Data::default()), tx: broadcast::channel(512).0,
+        Self { data: Mutex::new(Data::default()), tx: broadcast::channel(1024).0,
             live: AtomicBool::new(true), viewers: AtomicUsize::new(0) }
     }
     fn push(&self, input: &[u8]) {

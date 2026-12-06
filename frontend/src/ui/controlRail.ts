@@ -94,11 +94,31 @@ function jumpTo(group: HTMLElement): void {
   });
 }
 
+const CJK_RE = /[\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff]/;
+
+// Vertical text belongs on the span so WebKit recalculates the button width on language changes.
+function renderRailLabel(el: HTMLButtonElement, label: string): void {
+  const isCjk = CJK_RE.test(label);
+  el.classList.toggle('rail-item-cjk', isCjk);
+  if (!isCjk) {
+    const span = document.createElement('span');
+    span.className = 'rail-item-vert';
+    span.textContent = label;
+    el.replaceChildren(span);
+    return;
+  }
+  el.replaceChildren(...Array.from(label, (ch) => {
+    const span = document.createElement('span');
+    span.textContent = ch;
+    return span;
+  }));
+}
+
 /** Refresh the labels (init and language switch). */
 function syncLabels(): void {
   items.forEach((it) => {
     const full = titleOf(it.group);          // tooltip keeps the full, unambiguous name
-    it.el.textContent = railLabel(it.group);
+    renderRailLabel(it.el, railLabel(it.group));
     it.el.title = full;
     it.el.setAttribute('aria-label', full);
   });

@@ -92,6 +92,20 @@ fn history_subscription_is_ordered_bounded_and_closed() {
     assert!(!session.live.load(Ordering::Acquire));
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn lagged_live_viewer_resumes_from_current_edge_until_close() {
+    let (tx, mut rx) = tokio::sync::broadcast::channel::<Bytes>(2);
+    let _ = tx.send(Bytes::from_static(b"old-1"));
+    let _ = tx.send(Bytes::from_static(b"old-2"));
+    let _ = tx.send(Bytes::from_static(b"live-1"));
+    let _ = tx.send(Bytes::from_static(b"live-2"));
+    let _ = tx.send(Bytes::new());
+    assert_eq!(player::next_live_chunk(&mut rx).await.as_deref(), Some(&b"live-2"[..]));
+    assert_eq!(player::next_live_chunk(&mut rx).await.as_deref(), Some(&b""[..]));
+    drop(tx);
+    assert!(player::next_live_chunk(&mut rx).await.is_none());
+}
+
 #[test]
 fn dtmb_rate_plan_keeps_the_entire_television_channel() {
     let plan = crate::rate_plan::RatePlan::new(15_625_000.0, "dtmb", 8_000_000.0).unwrap();

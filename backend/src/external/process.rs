@@ -102,6 +102,7 @@ impl Process {
             let mut retiring = false;
             let mut stdout_eof = false;
             let mut stderr_eof = false;
+            let mut last_housekeeping = Instant::now();
             let result = (|| -> Result<(), String> {
                 loop {
                     if worker_stop.load(Ordering::Acquire) { return Ok(()); }
@@ -141,44 +142,49 @@ impl Process {
                         }
                         if written == BLOCK_LIMIT { break; }
                     }
-                    // Bounded work per turn keeps cancellation responsive even for noisy children.
-                    if !stdout_eof { for _ in 0..8 {
-                        match stdout.read(&mut scratch) {
-                            Ok(0) => { stdout_eof = true; break; }
-                            Ok(count) => { progress = true; append_lines(&scratch[..count], &mut line, &out_tx)?; }
-                            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
-                            Err(error) => return Err(format!("decoder stdout: {error}")),
-                        }
-                    } }
-                    if !stderr_eof { for _ in 0..8 {
-                        match stderr.read(&mut scratch) {
-                            Ok(0) => { stderr_eof = true; break; }
-                            Ok(count) => {
-                                progress = true;
-                                if probe { append_lines(&scratch[..count], &mut stderr_line, &out_tx)?; }
-                                for byte in &scratch[..count] {
-                                    if diagnostics.len() == 16 * 1024 { diagnostics.pop_front(); }
-                                    diagnostics.push_back(*byte);
-                                }
+                    let do_housekeeping = !progress || probe || finishing.is_some() || retiring
+                        || last_housekeeping.elapsed() >= Duration::from_millis(8);
+                    if do_housekeeping {
+                        last_housekeeping = Instant::now();
+                        // Bounded work per turn keeps cancellation responsive even for noisy children.
+                        if !stdout_eof { for _ in 0..8 {
+                            match stdout.read(&mut scratch) {
+                                Ok(0) => { stdout_eof = true; break; }
+                                Ok(count) => { progress = true; append_lines(&scratch[..count], &mut line, &out_tx)?; }
+                                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                                Err(error) => return Err(format!("decoder stdout: {error}")),
                             }
-                            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
-                            Err(error) => return Err(format!("decoder stderr: {error}")),
+                        } }
+                        if !stderr_eof { for _ in 0..8 {
+                            match stderr.read(&mut scratch) {
+                                Ok(0) => { stderr_eof = true; break; }
+                                Ok(count) => {
+                                    progress = true;
+                                    if probe { append_lines(&scratch[..count], &mut stderr_line, &out_tx)?; }
+                                    for byte in &scratch[..count] {
+                                        if diagnostics.len() == 16 * 1024 { diagnostics.pop_front(); }
+                                        diagnostics.push_back(*byte);
+                                    }
+                                }
+                                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                                Err(error) => return Err(format!("decoder stderr: {error}")),
+                            }
+                        } }
+                        // A live boundary has written every admitted input block.
+                        // Preserve complete available records without waiting for EOF.
+                        if retiring { return Ok(()); }
+                        if let Some(status) = child.try_wait().map_err(|e| format!("decoder wait: {e}"))? {
+                            if !stdout_eof || !stderr_eof { continue; }
+                            if !line.is_empty() { emit_line(&mut line, &out_tx)?; }
+                            if probe && !stderr_line.is_empty() { emit_line(&mut stderr_line, &out_tx)?; }
+                            let accepted = if let Some(code) = probe_exit { status.code() == Some(code) } else { status.success() };
+                            if (!probe && finishing.is_none()) || !accepted {
+                                return Err(format!("decoder exited {status}: {}", String::from_utf8_lossy(&diagnostics.into_iter().collect::<Vec<_>>())));
+                            }
+                            return Ok(());
                         }
-                    } }
-                    // A live boundary has written every admitted input block.
-                    // Preserve complete available records without waiting for EOF.
-                    if retiring { return Ok(()); }
-                    if let Some(status) = child.try_wait().map_err(|e| format!("decoder wait: {e}"))? {
-                        if !stdout_eof || !stderr_eof { continue; }
-                        if !line.is_empty() { emit_line(&mut line, &out_tx)?; }
-                        if probe && !stderr_line.is_empty() { emit_line(&mut stderr_line, &out_tx)?; }
-                        let accepted = if let Some(code) = probe_exit { status.code() == Some(code) } else { status.success() };
-                        if (!probe && finishing.is_none()) || !accepted {
-                            return Err(format!("decoder exited {status}: {}", String::from_utf8_lossy(&diagnostics.into_iter().collect::<Vec<_>>())));
-                        }
-                        return Ok(());
+                        if finishing.is_some_and(|start| start.elapsed() >= FINISH_TIMEOUT) { return Err("decoder did not finish within 10 seconds of EOF".into()); }
                     }
-                    if finishing.is_some_and(|start| start.elapsed() >= FINISH_TIMEOUT) { return Err("decoder did not finish within 10 seconds of EOF".into()); }
                     if !progress {
                         let mut fds = [
                             PollFd { fd: if pending.is_some() { stdin.as_ref().map_or(-1, AsRawFd::as_raw_fd) } else { -1 }, events: 4, revents: 0 },

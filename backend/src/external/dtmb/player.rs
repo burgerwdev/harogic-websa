@@ -123,6 +123,16 @@ fn error(status: StatusCode, message: &str) -> Response {
     (status, axum::Json(json!({"error":message}))).into_response()
 }
 
+pub(super) async fn next_live_chunk(input: &mut tokio::sync::broadcast::Receiver<Bytes>) -> Option<Bytes> {
+    loop {
+        match tokio::time::timeout(Duration::from_secs(5), input.recv()).await {
+            Ok(Ok(bytes)) => return Some(bytes),
+            Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => continue,
+            Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) | Err(_) => return None,
+        }
+    }
+}
+
 pub async fn play(id: String, program: u16) -> Response {
     let session = SESSIONS.lock().unwrap().get(&id).and_then(|value| value.upgrade());
     let Some(session) = session.filter(|s| s.live.load(Ordering::Acquire)) else {
@@ -150,7 +160,8 @@ pub async fn play(id: String, program: u16) -> Response {
     let mut command = tokio::process::Command::new(dependency().path.as_ref().unwrap());
     if let Some(device) = device { hardware_device(&mut command, device); }
     command.args(["-hide_banner", "-loglevel", "error", "-nostdin", "-threads", "2", "-filter_threads", "1",
-        "-fflags", "+discardcorrupt", "-analyzeduration", "2000000", "-probesize", "4000000", "-readrate", "1", "-f", "mpegts", "-i", "pipe:0"]);
+        "-fflags", "+discardcorrupt", "-analyzeduration", "2000000", "-probesize", "4000000",
+        "-readrate", "1.25", "-readrate_initial_burst", "1.5", "-f", "mpegts", "-i", "pipe:0"]);
     if !selected.video.is_empty() {
         command.args(["-map", &format!("0:p:{program}:v:0")]);
         video_encoding(&mut command, device.is_some());
@@ -182,12 +193,15 @@ pub async fn play(id: String, program: u16) -> Response {
         let writer = tokio::spawn(async move {
             for bytes in history {
                 if !session.live.load(Ordering::Acquire) { return; }
-                if !matches!(tokio::time::timeout(Duration::from_secs(5), stdin.write_all(&bytes)).await, Ok(Ok(()))) { return; }
+                if !matches!(tokio::time::timeout(Duration::from_secs(10), stdin.write_all(&bytes)).await, Ok(Ok(()))) { return; }
             }
             while session.live.load(Ordering::Acquire) {
-                let Ok(Ok(bytes)) = tokio::time::timeout(Duration::from_secs(5), input.recv()).await else { break; };
-                if bytes.is_empty() { break; }
-                if !matches!(tokio::time::timeout(Duration::from_secs(5), stdin.write_all(&bytes)).await, Ok(Ok(()))) { break; }
+                match next_live_chunk(&mut input).await {
+                    Some(bytes) if !bytes.is_empty() => {
+                        if !matches!(tokio::time::timeout(Duration::from_secs(10), stdin.write_all(&bytes)).await, Ok(Ok(()))) { break; }
+                    }
+                    _ => break,
+                }
             }
         });
         let diagnostics = tokio::spawn(async move {

@@ -1,4 +1,6 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
+import { setLang } from '../core/i18n';
+import { initControlRail } from '../ui/controlRail';
 import { activeIndex } from '../ui/railMath';
 
 describe('activeIndex (control rail scroll spy)', () => {
@@ -33,5 +35,29 @@ describe('activeIndex (control rail scroll spy)', () => {
   it('handles a single group', () => {
     expect(activeIndex([30], 0)).toBe(0);
     expect(activeIndex([30], 999)).toBe(0);
+  });
+});
+
+describe('controlRail label rendering', () => {
+  afterEach(() => {
+    setLang('en');
+    document.body.innerHTML = '';
+  });
+
+  it('stacks CJK rail labels in spans and keeps ASCII labels plain', () => {
+    document.body.innerHTML =
+      '<div id="control-rail"><div id="rail-items"></div></div>' +
+      '<div class="control-panel"><div class="control-group"><span class="group-title" data-i18n="graph">Graph</span></div></div>';
+    setLang('zh');
+    initControlRail();
+    const item = document.querySelector('.rail-item') as HTMLButtonElement;
+    expect(item.classList.contains('rail-item-cjk')).toBe(true);
+    expect(item.textContent).toBe('图形');
+    expect(Array.from(item.querySelectorAll('span')).map((s) => s.textContent)).toEqual(['图', '形']);
+
+    setLang('en');
+    expect(item.classList.contains('rail-item-cjk')).toBe(false);
+    expect(item.textContent).toBe('GPH');
+    expect(item.querySelector('.rail-item-vert')?.textContent).toBe('GPH');
   });
 });

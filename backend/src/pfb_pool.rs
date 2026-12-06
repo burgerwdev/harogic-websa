@@ -250,8 +250,7 @@ impl PfbBenchPool {
         taps_per_phase: usize,
     ) -> Option<Self> {
         let mut controller = Pfb::with_taps(fs, 2, taps_per_phase)?;
-        if !controller.avx2
-            || strategy > 1
+        if strategy > 1
             || (!emit_iq && bins.is_empty())
             || bins.len() > controller.m
             || bins.iter().any(|&bin| bin as usize >= controller.m)
@@ -260,7 +259,7 @@ impl PfbBenchPool {
         {
             return None;
         }
-        controller.fir_kernel = 1;
+        controller.fir_kernel = if controller.avx2 || cfg!(target_arch = "aarch64") { 1 } else { 0 };
         if emit_iq {
             let mut sorted = bins.clone();
             sorted.sort_unstable();
@@ -1344,6 +1343,14 @@ mod tests {
             );
             assert!(stats.max_pending <= MAX_IN_FLIGHT as u32);
             assert!(stats.max_ready <= MAX_IN_FLIGHT as u32);
+            let timings = stream.timings();
+            assert_eq!(timings.process.count, seen as u64);
+            if crate::timing::thread_cpu_ns().is_some() {
+                assert_eq!(timings.process_cpu.count, seen as u64);
+                let slowest = timings.max_events[PoolTimingStage::Process as usize]
+                    .expect("process stage should record a slowest event");
+                assert!(slowest.cpu_ns.is_some());
+            }
         }
     }
 }

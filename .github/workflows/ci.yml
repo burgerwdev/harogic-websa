@@ -57,6 +57,47 @@ jobs:
         run: |
           cargo test --release -j 1 --manifest-path backend/Cargo.toml --lib --bins --tests -- --test-threads=1
 
+  native-arm64:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-gnu
+      - name: Install AArch64 cross-toolchain, QEMU and FDK AAC 2.0.3
+        run: |
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get -o Acquire::Retries=3 install -y cmake gcc-aarch64-linux-gnu g++-aarch64-linux-gnu git pkg-config qemu-user
+          source_dir="$(mktemp -d)"
+          trap 'rm -rf -- "$source_dir"' EXIT
+          git -C "$source_dir" init
+          git -C "$source_dir" remote add origin https://github.com/mstorsjo/fdk-aac.git
+          git -C "$source_dir" fetch --depth 1 origin 716f4394641d53f0d79c9ddac3fa93b03a49f278
+          git -C "$source_dir" checkout --detach FETCH_HEAD
+          cmake -S "$source_dir" -B "$source_dir/build" \
+            -DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR=aarch64 \
+            -DCMAKE_C_COMPILER=aarch64-linux-gnu-gcc -DCMAKE_CXX_COMPILER=aarch64-linux-gnu-g++ \
+            -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr/aarch64-linux-gnu \
+            -DCMAKE_INSTALL_LIBDIR=lib -DBUILD_SHARED_LIBS=ON
+          cmake --build "$source_dir/build" --parallel 2
+          sudo cmake --install "$source_dir/build"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: backend
+          key: aarch64
+      - name: ARM64 PFB, narrow and pool kernel tests (QEMU)
+        env:
+          PKG_CONFIG_ALLOW_CROSS: '1'
+          PKG_CONFIG_PATH: /usr/aarch64-linux-gnu/lib/pkgconfig
+          CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
+          CXX_aarch64_unknown_linux_gnu: aarch64-linux-gnu-g++
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER: qemu-aarch64 -L /usr/aarch64-linux-gnu
+        run: |
+          cargo test --release --target aarch64-unknown-linux-gnu -j 1 --manifest-path backend/Cargo.toml --lib pfb:: -- --test-threads=1
+          cargo test --release --target aarch64-unknown-linux-gnu -j 1 --manifest-path backend/Cargo.toml --lib pfb_pool:: -- --test-threads=1
+          cargo test --release --target aarch64-unknown-linux-gnu -j 1 --manifest-path backend/Cargo.toml --lib narrow:: -- --test-threads=1
+
   python-tools:
     runs-on: ubuntu-latest
     strategy:
