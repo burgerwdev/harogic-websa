@@ -94,13 +94,11 @@ make sdk-shim                  # 硬件适配器，需要厂商 SDK
 
 ## 许可与致谢
 
-有权授权的自有代码采用 [AGPL-3.0-only](LICENSE)，并附[第 7 条链接例外](LICENSE-EXCEPTION)，
-**仅允许 HAROGIC SDK、FDK AAC 的指定组合**（`LicenseRef-Harogic-WebSA`）。自有代码及修改版本
-保留适用的对应源码义务，包括修改网络版本的源码提供。界面提供许可文本及本地构建对应的源码入口。
+项目自有代码采用 [Apache License 2.0](LICENSE)（`Apache-2.0`）许可。界面提供许可文本及本地构建对应的源码入口。
 
 第三方代码、库、模型和独立解码程序保留原许可，详见[适用范围及历史 MIT 授权](LICENSING.md)、
-[第三方声明](THIRD_PARTY_NOTICES.md)及[核对依据与未决问题](docs/zh-CN/LICENSING.md)。
-此前发布的 MIT 版本仍保留原 [MIT 授权](LICENSES/MIT-legacy.txt)。HAROGIC SDK 继续单独获取；
-项目链接例外不授予厂商 SDK 的再分发权。
+[第三方声明](THIRD_PARTY_NOTICES.md)及[许可核对记录](docs/zh-CN/LICENSING.md)。
+此前发布的 MIT 版本仍保留原 [MIT 授权](LICENSES/MIT-legacy.txt)。专有 HAROGIC SDK
+不提交至源码仓库，源码构建时需单独获取。
 
 作者：[好奇牛马 (Bilibili)](https://space.bilibili.com/28447213)。

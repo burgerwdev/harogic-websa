@@ -123,7 +123,7 @@ python tools/bench/multichannel_rf.py --shim <matching-sdk-shim.so> \
 
 ## 依赖与许可
 
-- 有权授权的自有代码：**AGPL-3.0-only，附 HAROGIC SDK／FDK AAC 第 7 条例外**（`LicenseRef-Harogic-WebSA`）。参见[范围](../../LICENSING.md)、[第三方声明](../../THIRD_PARTY_NOTICES.md)及[源码打包／未决权利](LICENSING.md)。此前 MIT 授权继续有效。
+- 有权授权的自有代码：**Apache License 2.0**（`Apache-2.0`）。参见[范围](../../LICENSING.md)、[第三方声明](../../THIRD_PARTY_NOTICES.md)及[许可详情](LICENSING.md)。此前 MIT 授权继续有效。
 - 原生监听降噪包含 DeepFilterNet3，以及 GTCRN、UL_UNAS、FastEnhancer。后三项使用官方 MIT 许可 ONNX 权重和原生 ONNX Runtime CPU 库；PCM 处理和流式接收使用 Rust。参见[模型版本、许可、采样率、衰减和延迟](../../backend/models/nr/README.txt)。源码构建可先运行 `bash tools/fetch-nr-runtime.sh` 恢复固定版本库，再执行 `make package-runtime`。
 - `htra_api.py`：HAROGIC 官方 SDK Python 包装，版权归 HAROGIC（海得逻捷）；排除在换证及新生成的源码归档外，厂商再分发／修改条款待核实。
 - `libhtraapi.so`：专有二进制，**不在本仓库**，需从 HAROGIC 官方获取

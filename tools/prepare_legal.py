@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: LicenseRef-Harogic-WebSA
-# AGPL-3.0-only with ../LICENSE-EXCEPTION; scope in ../LICENSING.md.
+# SPDX-License-Identifier: Apache-2.0
+# Project-owned code: Apache-2.0; scope in ../LICENSING.md.
 """Prepare local license notices and a source snapshot for the frontend build.
 
 No SDK installation, network service, Git index or tracked runtime is modified.
@@ -24,7 +24,7 @@ from pathlib import Path, PurePosixPath
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE_DIRS = {'.github', 'backend', 'contracts', 'docs', 'dsp', 'frontend', 'tests', 'tools', 'LICENSES'}
 ROOT_FILES = {
-    'AGENTS.md', '.gitignore', '.gitattributes', 'LICENSE', 'LICENSE-EXCEPTION', 'LICENSE-PACKAGE',
+    'AGENTS.md', '.gitignore', '.gitattributes', 'LICENSE',
     'LICENSING.md', 'THIRD_PARTY_NOTICES.md', 'README.md', 'README.zh-CN.md',
     'Makefile', 'pyproject.toml', 'requirements.txt', 'requirements-dev.txt',
     'requirements-lock.txt', 'build.sh', 'setup.sh', 'run.sh', 'stop.sh', 'status.sh',
@@ -32,9 +32,7 @@ ROOT_FILES = {
 }
 EXCLUDED_PARTS = {'target', 'node_modules', 'dist', '__pycache__', 'pkg'}
 LICENSE_FILES = {
-    'LICENSE': 'AGPL-3.0-only.txt',
-    'LICENSE-EXCEPTION': 'LICENSE-EXCEPTION.txt',
-    'LICENSE-PACKAGE': 'LICENSE-PACKAGE.txt',
+    'LICENSE': 'Apache-2.0.txt',
     'LICENSING.md': 'LICENSING.txt',
     'THIRD_PARTY_NOTICES.md': 'THIRD_PARTY_NOTICES.txt',
 }
@@ -108,7 +106,7 @@ def snapshot(root: Path) -> tuple[dict, dict[str, bytes]]:
     manifest = {
         'format': 1, 'source_id': source_id, 'version': version[1],
         'tree_sha256': tree_hash, 'git_revision': revision, 'git_dirty': dirty,
-        'license': 'LicenseRef-Harogic-WebSA', 'files': files,
+        'license': 'Apache-2.0', 'files': files,
         'archive': f'websa-source-{source_id}.tar.gz',
         'excluded': 'Runtime/build outputs, generated legal bundle, Git internals, vendor SDK and htra_api.py. See docs/en/LICENSING.md for dependency source/provenance limitations.',
     }

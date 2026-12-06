@@ -78,7 +78,7 @@ def test_detects_stale_sources_modes_notices_and_corrupt_archives(checkout):
     with pytest.raises(ValueError, match='stale'):
         check(checkout, output)
     updated = prepare(checkout, output)
-    (output / 'LICENSE-EXCEPTION.txt').write_text('accidentally omitted permission')
+    (output / 'Apache-2.0.txt').write_text('accidentally altered license')
     with pytest.raises(ValueError, match='packaged license differs'):
         check(checkout, output)
     prepare(checkout, output)

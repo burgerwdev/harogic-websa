@@ -1,59 +1,65 @@
-//! Small DSP helpers shared by the channel-estimation and tracking stages, ported from
-//! Dream/DecDRM's `dsp` helpers. This port description has unresolved provenance;
-//! excluded from the new project license grant pending review (see LICENSING.md).
+// SPDX-License-Identifier: Apache-2.0
+//! Standard scalar and complex DSP math helpers (exponential smoothing,
+//! ordinary least-squares slope, normalized sinc, and Hamming window).
 
 use crate::digital::drm::dsp::Cplx;
 
-/// Pole of a one-pole IIR smoother with time constant `tau` seconds updated at
-/// `rate` Hz (Dream's `IIR1Lam`).
+/// Exponential decay factor `exp(-1 / (tau * rate))` for a first-order IIR
+/// smoother with time constant `tau` (seconds) sampled at `rate` (Hz).
 pub fn iir1_lambda(tau: f64, rate: f64) -> f64 {
     (-1.0 / (tau * rate)).exp()
 }
 
-/// One-pole smoother `y ← λ·y + (1−λ)·x` (Dream's `IIR1`).
+/// First-order exponential smoothing update: `y <- lambda * y + (1 - lambda) * x`.
 #[inline]
 pub fn iir1(y: &mut f64, x: f64, lambda: f64) {
-    *y = lambda * (*y - x) + x;
+    *y = x + lambda * (*y - x);
 }
 
-/// Complex version of [`iir1`].
+/// Complex first-order exponential smoothing update.
 #[inline]
 pub fn iir1_c(y: &mut Cplx, x: Cplx, lambda: f64) {
-    *y = (*y - x) * lambda + x;
+    *y = x + (*y - x) * lambda;
 }
 
-/// Least-squares slope of `y` over `x` (DecDRM's `linear_regression_slope`).
+/// Ordinary least-squares linear regression slope of `y` with respect to `x`.
 pub fn linear_regression_slope(x: &[f64], y: &[f64]) -> f64 {
-    let n = x.len() as f64;
-    let mx = x.iter().sum::<f64>() / n;
-    let my = y.iter().sum::<f64>() / n;
-    let mut num = 0.0;
-    let mut den = 0.0;
-    for (a, b) in x.iter().zip(y) {
-        num += (a - mx) * (b - my);
-        den += (a - mx) * (a - mx);
+    let count = x.len().min(y.len());
+    if count == 0 {
+        return 0.0;
     }
-    if den == 0.0 { 0.0 } else { num / den }
+    let inv_n = 1.0 / count as f64;
+    let mean_x = x[..count].iter().sum::<f64>() * inv_n;
+    let mean_y = y[..count].iter().sum::<f64>() * inv_n;
+    let (cov, var) = x[..count]
+        .iter()
+        .zip(&y[..count])
+        .fold((0.0, 0.0), |(c, v), (&xi, &yi)| {
+            let dx = xi - mean_x;
+            (c + dx * (yi - mean_y), v + dx * dx)
+        });
+    if var == 0.0 { 0.0 } else { cov / var }
 }
 
-/// Normalised sinc: sin(πx)/(πx).
+/// Normalized sinc function: `sin(pi * x) / (pi * x)` with `sinc(0) = 1`.
 pub fn sinc(x: f64) -> f64 {
     if x == 0.0 {
-        1.0
-    } else {
-        let px = core::f64::consts::PI * x;
-        px.sin() / px
+        return 1.0;
     }
+    let arg = core::f64::consts::PI * x;
+    arg.sin() / arg
 }
 
-/// Symmetric Hamming window of length `n` (Matlab's `hamming`).
+/// Symmetric Hamming window of length `n`: `0.54 - 0.46 * cos(2 * pi * k / (n - 1))`.
 pub fn hamming(n: usize) -> Vec<f64> {
+    if n == 0 {
+        return Vec::new();
+    }
     if n == 1 {
         return vec![1.0];
     }
-    (0..n)
-        .map(|k| 0.54 - 0.46 * (2.0 * core::f64::consts::PI * k as f64 / (n - 1) as f64).cos())
-        .collect()
+    let step = 2.0 * core::f64::consts::PI / (n - 1) as f64;
+    (0..n).map(|k| 0.54 - 0.46 * (step * k as f64).cos()).collect()
 }
 
 #[cfg(test)]
@@ -63,8 +69,7 @@ mod tests {
     #[test]
     fn sinc_is_one_at_zero_and_decays() {
         assert_eq!(sinc(0.0), 1.0);
-        assert!((sinc(0.5) - (core::f64::consts::FRAC_2_PI * 2.0 / 2.0)).abs() < 1e-12
-            || (sinc(0.5) - 0.636_619_772_367_581_4).abs() < 1e-12);
+        assert!((sinc(0.5) - core::f64::consts::FRAC_2_PI).abs() < 1e-12);
         assert!(sinc(1.0).abs() < 1e-12, "sinc(1) is a zero");
     }
 

@@ -28,7 +28,7 @@ cp backend/models/nr/LICENSE.* backend/models/nr/ThirdPartyNotices.onnxruntime.t
 strip --strip-unneeded "$STAGING/linux-x86_64/websad" "$STAGING/linux-x86_64/libwebsa_san90_sdk_session.so"
 cp -R frontend/dist "$STAGING/frontend/dist"
 mkdir -p "$STAGING/linux-x86_64/licenses"
-cp LICENSE LICENSE-EXCEPTION LICENSE-PACKAGE LICENSING.md THIRD_PARTY_NOTICES.md "$STAGING/linux-x86_64/licenses/"
+cp LICENSE LICENSING.md THIRD_PARTY_NOTICES.md "$STAGING/linux-x86_64/licenses/"
 cp frontend/dist/legal/THIRD-PARTY-NOTICES.txt frontend/dist/legal/source-manifest.json "$STAGING/linux-x86_64/licenses/"
 # Replace the published output so obsolete Vite chunks cannot accumulate.
 rm -rf runtime/linux-x86_64 runtime/frontend

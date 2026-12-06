@@ -148,7 +148,7 @@ and historical reports.
 
 ## Dependencies and notices
 
-- Authorized project-owned code: **AGPL-3.0-only with the HAROGIC SDK / FDK AAC section 7 exception** (`LicenseRef-Harogic-WebSA`). See [scope](../../LICENSING.md), [third-party notices](../../THIRD_PARTY_NOTICES.md) and [source packaging / unresolved rights](LICENSING.md). Earlier MIT grants remain effective.
+- Authorized project-owned code: **Apache License 2.0** (`Apache-2.0`). See [scope](../../LICENSING.md), [third-party notices](../../THIRD_PARTY_NOTICES.md) and [licensing details](LICENSING.md). Earlier MIT grants remain effective.
 - Native listening NR includes DeepFilterNet3, GTCRN, UL_UNAS, and FastEnhancer. The latter three use official MIT-licensed ONNX weights and the native ONNX Runtime CPU library; PCM DSP and streaming are implemented in Rust. See [model versions, notices, rates, attenuation and delay](../../backend/models/nr/README.txt). Source builds can restore the pinned library with `bash tools/fetch-nr-runtime.sh` before `make package-runtime`.
 - `htra_api.py`: HAROGIC official SDK Python wrapper, copyright HAROGIC; excluded from relicensing and generated source bundles pending confirmation of the vendor's redistribution/modification terms.
 - `libhtraapi.so`: proprietary binary, **not included** — obtain from HAROGIC

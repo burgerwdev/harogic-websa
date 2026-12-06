@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: LicenseRef-Harogic-WebSA
-// Project-owned code: AGPL-3.0-only with ../../LICENSE-EXCEPTION; see ../../LICENSING.md.
+// SPDX-License-Identifier: Apache-2.0
+// Project-owned code: Apache-2.0; see ../../LICENSING.md.
 // Entry point: initialize all modules
 import './style.css';
 import { initSdrScan } from './ui/sdrScan';

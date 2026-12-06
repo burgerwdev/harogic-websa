@@ -103,16 +103,13 @@ kernels; `frontend/` owns browser interaction; `contracts/` holds shared limits;
 
 ## License and attribution
 
-Project-owned code that we can authorize uses [AGPL-3.0-only](LICENSE) with a
-[section 7 linking exception](LICENSE-EXCEPTION) for **HAROGIC SDK and FDK AAC only**
-(`LicenseRef-Harogic-WebSA`). Project code and modifications retain their applicable
-Corresponding Source obligations, including the modified network version's source offer.
-The UI links to the license texts and a versioned local source snapshot.
+Project-owned code is licensed under the [Apache License, Version 2.0](LICENSE)
+(`Apache-2.0`). The UI links to the license texts and a versioned local source snapshot.
 
 Third-party code, libraries, models and independent decoders retain their original terms;
 see [scope and earlier MIT grants](LICENSING.md), [third-party notices](THIRD_PARTY_NOTICES.md)
-and [review evidence / unresolved rights](docs/en/LICENSING.md). Earlier MIT releases remain
+and [licensing details](docs/en/LICENSING.md). Earlier MIT releases remain
 available under their original [MIT grant](LICENSES/MIT-legacy.txt). The proprietary HAROGIC
-SDK must still be obtained separately; the exception supplies no vendor redistribution rights.
+SDK is not committed to the source repository and must be obtained separately when building from source.
 
 Author: [好奇牛马 (Bilibili)](https://space.bilibili.com/28447213).

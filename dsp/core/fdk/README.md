@@ -11,9 +11,8 @@ the wasm archive is never used as a native library.
   licence; **no patent licence is granted** — see the full [NOTICE](NOTICE) and
   [MODULE_LICENSE_FRAUNHOFER](MODULE_LICENSE_FRAUNHOFER) retained here).
   Binary recipients must have free access to the complete FDK source and changes
-  under its own terms. The project [linking exception](../../../LICENSE-EXCEPTION)
-  does not waive that requirement. The archive's exact revision/patch provenance
-  still needs confirmation; see the [review](../../../docs/en/LICENSING.md).
+  under its own terms. Switching project-owned code to Apache-2.0 does not waive
+  that Fraunhofer NOTICE requirement; see the [review](../../../docs/en/LICENSING.md).
 - The live receiver uses FDK's `TT_DRM` decoder for AAC-LC, HE-AAC, HE-AAC v2 and
   xHE-AAC/USAC. FDK 2.0.3 supports the DRM type-9 xHE static configuration and USAC
   access units; libxaac remains a separate wasm diagnostic decoder.

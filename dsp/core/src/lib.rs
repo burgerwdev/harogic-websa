@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: LicenseRef-Harogic-WebSA
-// Project-owned code: AGPL-3.0-only with ../../../LICENSE-EXCEPTION.
+// SPDX-License-Identifier: Apache-2.0
+// Project-owned code: Apache-2.0; see ../../../LICENSING.md.
 // Third-party modules retain their own terms; see ../../../LICENSING.md.
 //! WebSA DSP kernels shared by native receivers and browser Web Workers.
 //!

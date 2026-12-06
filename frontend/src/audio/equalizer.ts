@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-Harogic-WebSA
+// SPDX-License-Identifier: Apache-2.0
 // Local speaker EQ; source PCM, recording and decoder paths are untouched.
 export const EQ_BANDS = [80, 250, 1000, 4000, 12000] as const;
 export interface EqualizerSettings { enabled: boolean; gains: number[]; trim: number }

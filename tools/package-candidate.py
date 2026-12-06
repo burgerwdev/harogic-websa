@@ -82,7 +82,7 @@ def main():
     legal = json.loads((ROOT / 'frontend/dist/legal/source-manifest.json').read_text())
     files = {name: ROOT / name for name in (
         'run.sh', 'stop.sh', 'status.sh', 'lifecycle.sh', 'supervise.py', 'pyproject.toml',
-        'LICENSE', 'LICENSE-EXCEPTION', 'LICENSE-PACKAGE', 'LICENSING.md', 'THIRD_PARTY_NOTICES.md')}
+        'LICENSE', 'LICENSING.md', 'THIRD_PARTY_NOTICES.md')}
     files.update({
         'runtime/linux-x86_64/websad': ROOT / 'backend/target/release/websad',
         'runtime/linux-x86_64/sdr_decode': ROOT / 'backend/target/release/sdr_decode',
