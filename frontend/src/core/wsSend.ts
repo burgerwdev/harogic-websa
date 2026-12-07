@@ -18,12 +18,14 @@ export function onCommandSent(listener: (command: Readonly<Record<string, unknow
   return () => { commandListeners.delete(listener); };
 }
 
-export function send(obj: object) {
+export function send(obj: object): boolean {
   if (ws && ws.readyState === WebSocket.OPEN) {
     const command = obj as Record<string, unknown>;
     const identified = command.request_id === undefined && command.cmd !== 'STATUS'
       ? { ...command, request_id: `ws-command-${++requestSequence}` } : command;
     ws.send(JSON.stringify(identified));
     for (const listener of commandListeners) listener(identified);
+    return true;
   }
+  return false;
 }

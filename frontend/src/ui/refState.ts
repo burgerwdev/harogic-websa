@@ -24,7 +24,9 @@ export function confirmRefLevel(mode: string, value: unknown, acknowledgedReques
 	if (typeof value !== 'number' || !Number.isFinite(value)) return;
 	effectiveRefLevel.confirm(value);
 	const requested = typeof storedRequest === 'number' && Number.isFinite(storedRequest) ? storedRequest : value;
-	const matchesIntent = refLevel.desiredValue() !== null && acknowledgedRequest === refLevel.desiredValue();
+	const desired = refLevel.desiredValue();
+	const matchesIntent = desired !== null && typeof acknowledgedRequest === 'number'
+		&& Number.isFinite(acknowledgedRequest) && Math.abs(acknowledgedRequest - desired) < 0.05;
 	if (mode !== confirmedMode || matchesIntent) refLevel.reset();
 	confirmedMode = mode;
 	refLevel.confirm(requested);

@@ -42,6 +42,9 @@ export let peakMarks: any[] | null = null;
 
 export function setPeakMarks(v: any[] | null) { peakMarks = v; }
 
+export let swpPower: Float32Array | null = null;
+export function setSwpPower(v: Float32Array | null) { swpPower = v; }
+
 export let rtaData: any = null;
 
 export function setRtaData(v: any) { rtaData = v; }
@@ -53,6 +56,8 @@ export function setRtaDisplays(v: (Float32Array | null)[]) { rtaDisplays = v; }
 export let rtaAvgN: number[] = [0, 0, 0, 0];
 
 export let rtaAvgSum: (Float32Array | null)[] = [null, null, null, null];
+
+export let rtaAvgBinCounts: (Uint32Array | null)[] = [null, null, null, null];
 
 export let rtaDone: boolean[] = [false, false, false, false];
 
@@ -75,7 +80,7 @@ export function setFreqVersion(v: number) { freqVersion = v; }
 export let activeTraceIdx = 0;
 
 export function setActiveTraceIdx(v: number) {
-  if (activeTraceIdx !== v) setRtaDensity2d(null);
+  if (activeTraceIdx !== v && rtaDensity2d?.source !== 'live') setRtaDensity2d(null);
   activeTraceIdx = v;
 }
 

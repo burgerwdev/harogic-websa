@@ -10,11 +10,12 @@ import { createParam } from '../../core/params';
 import { send } from '../../core/wsSend';
 import { updateInfoBar } from '../../render/infobar';
 import { requestRender } from '../../render/redraw';
-import { clampDisplayRef, displayRefDiverges, displayRefMin, displayRefMax, hardwareRefForDisplay, needsHardwareRef, getDisplayRef, rawToDisplayRef, rejectDisplayRefRequest, setDisplayRef, shiftDisplayRef } from '../displayRef';
+import { clampDisplayRef, displayRefDiverges, displayRefMin, displayRefMax, hardwareRefForDisplay, needsHardwareRef, getAbsoluteDisplayRef, rejectDisplayRefRequest, setDisplayRef, setRelativeDisplayRef, shiftDisplayRef } from '../displayRef';
 import { currentGraphMode, measurementOwnsDevice } from '../graphMode';
 import { refLevel } from '../refState';
 import { autoScaleBusy, autoScaleRequest, clearAutoScaleHint } from '../refAutoScale';
-import { displayOffset, displayUnit } from '../displayState';
+import { displayOffset } from '../displayState';
+import { refreshLimitUnits } from '../limits';
 import { syncWfRangeUi } from '../wfRange';
 import { AMP_FIELDS, type AmpField, setAmpField, syncAmpAvailability } from '../ampState';
 
@@ -29,25 +30,29 @@ export function refStepDbm(): number {
 }
 
 export function adjustRefLevel(direction: -1 | 1) {
-  const base = getDisplayRef();
+  const base = getAbsoluteDisplayRef();
   const next = steppedRefLevel(base, refStepDbm(), direction, displayRefMin(), displayRefMax());
   if (next !== base) commitRefLevel(next);
 }
 
-/** Apply external gain/loss compensation, or pan the relative display's level offset. */
+/** Apply external gain/loss compensation to absolute levels. */
 export function commitLevelOffset(value: number): void {
   if (!isFinite(value)) return;
   const delta = value - displayOffset.get();
   displayOffset.set(value);
-  if (displayUnit.get() !== 'dB') {
-    shiftDisplayRef(delta);
-  }
-  syncRefBounds();
+  shiftDisplayRef(delta);
   syncRefUI(true);
+  refreshLimitUnits();
   const box = document.getElementById('input-offset') as HTMLInputElement | null;
   if (box && document.activeElement !== box) box.value = String(Number(value.toFixed(1)));
   updateInfoBar();
   requestRender();
+}
+
+export function setManualRelativeRef(top: number): void {
+  S.traces[S.activeTraceIdx]._normRefUserLocked = true;
+  setRelativeDisplayRef(top);
+  updateInfoBar();
 }
 
 /**
@@ -144,22 +149,30 @@ function renderRefClockIntent(): void {
 
 export function setRefClock(mode: string) {
   if (measurementOwnsDevice()) return;
-  refClockSource.set(mode);
-  sourceRequestId = `clock-source-${++clockRequestSequence}`;
-  renderRefClockIntent();
+  const reqId = `clock-source-${++clockRequestSequence}`;
   // In SDR the clock reconfigures the IQS capture chain; mute its transition first.
   if (currentGraphMode() === 'sdr') prepareSdrAudioTransition();
-  send({ cmd: 'SET_REFCK', mode, request_id: sourceRequestId });
+  if (!send({ cmd: 'SET_REFCK', mode, request_id: reqId })) {
+    renderRefClockIntent();
+    return;
+  }
+  refClockSource.set(mode);
+  sourceRequestId = reqId;
+  renderRefClockIntent();
 }
 
 export function toggleRefClkOut() {
   if (measurementOwnsDevice()) return;
   const on = !refClockOutput.get();
-  refClockOutput.set(on);
-  outputRequestId = `clock-output-${++clockRequestSequence}`;
-  renderRefClockIntent();
+  const reqId = `clock-output-${++clockRequestSequence}`;
   if (currentGraphMode() === 'sdr') prepareSdrAudioTransition();
-  send({ cmd: 'SET_REFCKOUT', on, request_id: outputRequestId });
+  if (!send({ cmd: 'SET_REFCKOUT', on, request_id: reqId })) {
+    renderRefClockIntent();
+    return;
+  }
+  refClockOutput.set(on);
+  outputRequestId = reqId;
+  renderRefClockIntent();
 }
 
 /** Readback may update rollback state, but only the newest correlated ACK settles intent. */
@@ -277,11 +290,11 @@ export function syncRefUI(force = false) {
     setDomProperty(inp, 'disabled', measurementOwnsDevice());
     // Discipline 4: the user can see that the device has not confirmed the new level yet.
     inp.classList.toggle('ref-pending', displayRefDiverges());
-    const ref = displayUnit.get() === 'dB' ? rawToDisplayRef(refLevel.get()) : getDisplayRef();
+    const ref = getAbsoluteDisplayRef();
     if (force || document.activeElement !== inp) inp.value = String(Number(ref.toFixed(1)));
   }
   const cv = document.getElementById('spectrum');
-  if (cv && currentGraphMode() === 'sdr') cv.dataset.sdrRef = String(Math.round(getDisplayRef()));
+  if (cv && currentGraphMode() === 'sdr') cv.dataset.sdrRef = String(Math.round(getAbsoluteDisplayRef()));
   const setBtn = document.getElementById('btn-ref-set') as HTMLButtonElement | null;
   if (setBtn) setDomProperty(setBtn, 'disabled', measurementOwnsDevice());
   // The step arrows stay usable at the ends of the SDR range as well (same rule as the swept

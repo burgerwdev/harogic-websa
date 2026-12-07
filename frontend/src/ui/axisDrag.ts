@@ -33,14 +33,8 @@
  * old window while the device is still reconfiguring. `refresh()` drops the preview when the
  * drawn window matches, or the requested display Ref is acknowledged and shown.
  *
- * The absolute (dBm) level axis follows the user's requested Ref, even when hardware gain limits
- * produce a different effective Ref. A drag previews and commits that request inside the manual
- * -160..40 dBm hardware bounds shifted by the level offset. In relative dB the top is pinned to 0,
- * so the same drag pans the level OFFSET (`commitLevelOffset`), the value that actually moves that
- * axis. That one is
- * the client's own display value, so it is applied as the pointer moves: nothing to wait for,
- * nothing to commit. Zooming dB/div is client-side in both displays, so the y wheel applies
- * immediately through the Level panel's own setter.
+ * An absolute drag previews the display Ref and commits the hardware-supported value.
+ * A relative drag moves the local graph top. Both displays apply dB/div locally.
  */
 import * as S from '../core/store';
 import { normalizeCenterSpan } from '../core/frequency';
@@ -48,13 +42,13 @@ import { send } from '../core/wsSend';
 import { currentGraphMode } from './graphMode';
 import { centerHz, spanHz } from './freqState';
 import { clampDisplayRef, clearDisplayBounds, getDisplayRange, getDisplayTop, hardwareRefForDisplay, hasDisplayBounds, pendingDisplayRef, setDisplayRefShiftHandler } from './displayRef';
-import { displayOffset, displayUnit } from './displayState';
+import { displayUnit } from './displayState';
 import { estimatedCaptureSpanHz } from './sdrState';
 import { cancelReceiverFocus, getCapture, getView, isZoomed } from './spectrumViewport';
 import { cancelSdrTuneRequest } from './sdrTuneRequest';
 import { beginFrequencyCommit } from './panels/frequency';
 import { beginRtaAxisTransition } from './panels/rta';
-import { commitLevelOffset, commitRefLevel, setScale } from './panels/refAmp';
+import { commitRefLevel, setManualRelativeRef, setScale } from './panels/refAmp';
 
 export type Axis = 'x' | 'y';
 export type FreqWindow = { lo: number; hi: number };
@@ -80,8 +74,6 @@ const MIN_SPAN_HZ = 100;
 
 type GestureBase = { freq: FreqWindow | null; level: LevelWindow };
 type Settle = { freq?: FreqWindow; level?: LevelWindow; levelAccepted?: boolean };
-/** What the level axis changes: the device reference, or the relative display's own offset. */
-type LevelTarget = 'ref' | 'offset';
 
 type Session = {
 	axis: Axis;
@@ -101,9 +93,7 @@ type Session = {
 	targetFreq: FreqWindow | null;
 	targetLevel: LevelWindow;
 	/** What the level axis means in the display unit on screen (see the header). */
-	level: LevelTarget;
-	/** The offset the gesture started from (only meaningful for `level: 'offset'`). */
-	baseOffset: number;
+	unit: 'dB' | 'dBm';
 	/** The last pointer target sent in this session; idle commits do not reset the drag origin. */
 	committedRef: number;
 	/**
@@ -205,7 +195,12 @@ export function axisBandAt(x: number, y: number, rect: Rect): Axis | null {
  */
 function refresh(): void {
 	const s = session;
-	if (!s || s.down || s.live || !s.settle) return;
+	if (!s) return;
+	if (s.axis === 'y' && s.unit !== displayUnit.get()) {
+		clearPreview();
+		return;
+	}
+	if (s.down || s.live || !s.settle) return;
 	if (s.axis === 'x' && sdrInFlight) return;
 	const want = s.settle;
 	let done = true;
@@ -272,13 +267,13 @@ export function syncFrequencyPreviewView(): void {
 /** The level window to draw and label right now (null when nothing is being previewed). */
 export function previewLevelWindow(): LevelWindow | null {
 	refresh();
-	return session ? session.targetLevel : null;
+	return session?.axis === 'y' && session.unit === 'dBm' ? session.targetLevel : null;
 }
 
 /** Only the stored requested Ref acknowledges the display; effective SDK Ref may differ. */
 export function confirmAxisRef(requested: unknown): void {
 	const s = session;
-	if (!s || s.axis !== 'y' || s.level !== 'ref' || !s.settle?.level
+	if (!s || s.axis !== 'y' || s.unit !== 'dBm' || !s.settle?.level
 		|| typeof requested !== 'number' || !near(requested, hardwareRefForDisplay(s.settle.level.ref), 0.05)) return;
 	s.settle.levelAccepted = true;
 	refresh();
@@ -287,7 +282,7 @@ export function confirmAxisRef(requested: unknown): void {
 /** Keep pending and held gestures on the same raw window when compensation changes. */
 export function shiftAxisRef(delta: number): void {
 	const s = session;
-	if (s && s.level === 'ref') {
+	if (s && s.unit === 'dBm') {
 		s.base.level = { ...s.base.level, ref: s.base.level.ref + delta };
 		s.targetLevel = { ...s.targetLevel, ref: s.targetLevel.ref + delta };
 		s.committedRef += delta;
@@ -301,7 +296,7 @@ setDisplayRefShiftHandler(shiftAxisRef);
 
 /** A rejected Ref must not leave a preview hiding the restored display. */
 export function rejectAxisRef(): void {
-	if (session?.axis === 'y' && session.level === 'ref' && session.settle?.level) clearPreview();
+	if (session?.axis === 'y' && session.unit === 'dBm' && session.settle?.level) clearPreview();
 }
 
 /** Only the matching command may settle a pan; older reports must not move newer input. */
@@ -372,7 +367,7 @@ export function xAxisTransform(): { sx: number; dxFrac: number } | null {
 export function yAxisTransform(): { sy: number; dyFrac: number } | null {
 	refresh();
 	const s = session;
-	if (!s || s.axis !== 'y') return null;
+	if (!s || s.axis !== 'y' || s.unit === 'dB') return null;
 	const base = committedLevelWindow();
 	const { ref, range } = s.targetLevel;
 	if (!(range > 0)) return null;
@@ -434,7 +429,7 @@ function rememberTarget(): void {
 
 /**
  * Start a gesture on an axis band. Returns false when the gesture is not available (no drawn
- * window yet, or the relative display unit for the level axis), in which case the caller leaves
+ * frequency window yet), in which case the caller leaves
  * the pointer event to whatever else handles it.
  */
 export function axisDragStart(axis: Axis, px: number, py: number, rect: Rect): boolean {
@@ -475,11 +470,7 @@ function beginSession(axis: Axis, px: number, py: number, rect: Rect, held: bool
 		zoomLevel: 1,
 		targetFreq: base.freq,
 		targetLevel: base.level,
-		// The absolute display has a reference level; the relative one has no device reference on
-		// its axis at all (the top is pinned to 0), so the same gesture moves the level offset -
-		// which is the value that actually pans that axis, and is client-side.
-		level: displayUnit.get() === 'dB' ? 'offset' : 'ref',
-		baseOffset: displayOffset.get(),
+		unit: displayUnit.get(),
 		committedRef: base.level.ref,
 		down: held,
 		live: true,
@@ -509,16 +500,8 @@ function applyPointer(px: number, py: number): void {
 	const range = bl.range * s.zoomLevel;
 	const anchorDb = levelAt(s.anchor, bl);
 	const ref = anchorDb + s.anchor * range + ((py - s.y0) / s.rect.h) * range;
-	if (s.level === 'offset') {
-		// Relative display: the gesture pans the level OFFSET. It is the client's own display
-		// value, so it is applied as the pointer moves (nothing to wait for, nothing to commit)
-		// and the target window stays where it was - the preview layer is not involved at all.
-		s.targetLevel = bl;
-		commitLevelOffset(s.baseOffset - (ref - bl.ref));
-		return;
-	}
-	// Match commitRefLevel's manual bounds without limiting the relative display's offset.
-	s.targetLevel = { ref: clampDisplayRef(ref), range };
+	s.targetLevel = { ref: s.unit === 'dBm' ? clampDisplayRef(ref) : ref, range };
+	if (s.unit === 'dB') setManualRelativeRef(ref);
 }
 
 export function axisDragMove(px: number, py: number): void {
@@ -599,7 +582,7 @@ function targetMoved(): boolean {
 		const tol = Math.max(1, 1e-6 * (b.hi - b.lo));
 		return !near(t.lo, b.lo, tol) || !near(t.hi, b.hi, tol);
 	}
-	if (s.level === 'offset') return false;         // applied live; there is no request to make
+	if (s.unit === 'dB') return false;
 	return !near(s.targetLevel.ref, s.committedRef, 0.05);
 }
 
@@ -632,7 +615,7 @@ function commit(reason: 'end' | 'idle'): void {
 		if (sent) {
 			settle.freq = sent;
 		}
-	} else if (s.axis === 'y' && s.level === 'ref') {
+	} else if (s.axis === 'y' && s.unit === 'dBm') {
 		const sent = commitRefLevel(s.targetLevel.ref);
 		if (sent !== null) {
 			settle.level = { ref: sent, range: s.targetLevel.range };

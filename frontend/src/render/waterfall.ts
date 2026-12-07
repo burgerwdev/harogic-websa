@@ -24,6 +24,28 @@ import { WaterfallProjectionCache } from './waterfallProjection';
 
 const MAX_HISTORY_COLUMNS = 16384;
 const MAX_SDR_COLUMNS = 65536;
+
+/** Parse #rgb, #rrggbb, or rgb(r, g, b) into packed little-endian ABGR uint32. */
+export function parseHexColorToAbgr(color: string): number {
+  const s = color.trim();
+  let r = 0, g = 0, b = 0;
+  if (s.startsWith('#')) {
+    const hex = s.slice(1);
+    if (hex.length === 3 || hex.length === 4) {
+      r = parseInt(hex[0] + hex[0], 16) || 0;
+      g = parseInt(hex[1] + hex[1], 16) || 0;
+      b = parseInt(hex[2] + hex[2], 16) || 0;
+    } else if (hex.length >= 6) {
+      r = parseInt(hex.slice(0, 2), 16) || 0;
+      g = parseInt(hex.slice(2, 4), 16) || 0;
+      b = parseInt(hex.slice(4, 6), 16) || 0;
+    }
+  } else {
+    const m = /rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/i.exec(s);
+    if (m) { r = Number(m[1]) & 255; g = Number(m[2]) & 255; b = Number(m[3]) & 255; }
+  }
+  return (255 << 24) | (b << 16) | (g << 8) | r;
+}
 type UniformRowGrid = { first: number; step: number; length: number };
 type RowGeometry = {
 	freq: Float64Array | null; lo: number; hi: number;
@@ -40,12 +62,14 @@ let projectedHistoryGrid: UniformRowGrid | undefined;
 // One current display mapping per retained axis, never a cache of zoom histories.
 const rowMappings = new WeakMap<Float64Array, { w: number; lo: number; hi: number; first: Int32Array; end: Int32Array }>();
 type LevelMapping = {
+	axis: WeakRef<Float64Array | UniformRowGrid>;
+	byteLength: number;
 	w: number; lo: number; hi: number; capLo: number; capHi: number;
 	first: Int32Array; end: Int32Array; mix: Float32Array;
 };
 // Shared by all rows on an axis; zoom replaces its mapping rather than retaining views.
 const levelMappings = new WeakMap<Float64Array | UniformRowGrid, LevelMapping>();
-const mappingOrder: { key: WeakRef<Float64Array | UniformRowGrid>; mapping: LevelMapping }[] = [];
+const mappingOrder = new Set<LevelMapping>();
 let mappingBytes = 0;
 const uniformGrids = new WeakMap<Float64Array, UniformRowGrid | null>();
 let floorKey = '';
@@ -164,16 +188,22 @@ function sliceLevelRow(row: Uint16Array, geometry: RowGeometry, w: number, lo: n
 			end[x] = -1;
 			mix[x] = (mid - at(left)) / (at(right) - at(left));
 		}
-		mapping = { w, lo, hi, capLo, capHi, first, end, mix };
-    levelMappings.set(grid, mapping);
-    mappingOrder.push({ key: new WeakRef(grid), mapping });
-    mappingBytes += w * 12;
-    while (mappingBytes > 8 * 1024 * 1024 && mappingOrder.length > 1) {
-      const old = mappingOrder.shift()!;
-      mappingBytes -= old.mapping.w * 12;
-      const key = old.key.deref();
-      if (key && levelMappings.get(key) === old.mapping) levelMappings.delete(key);
-    }
+		if (mapping) {
+			mappingOrder.delete(mapping);
+			mappingBytes -= mapping.byteLength;
+		}
+		mapping = { axis: new WeakRef(grid), byteLength: first.byteLength + end.byteLength + mix.byteLength,
+			w, lo, hi, capLo, capHi, first, end, mix };
+		levelMappings.set(grid, mapping);
+		mappingOrder.add(mapping);
+		mappingBytes += mapping.byteLength;
+		for (const oldest of mappingOrder) {
+			if (mappingBytes <= 8 * 1024 * 1024) break;
+			mappingOrder.delete(oldest);
+			mappingBytes -= oldest.byteLength;
+			const axis = oldest.axis.deref();
+			if (axis) levelMappings.delete(axis);
+		}
 	}
 	for (let x = 0; x < w; x++) {
 		const first = mapping.first[x], end = mapping.end[x];
@@ -293,6 +323,7 @@ function paintHistory(ctx: CanvasRenderingContext2D, width: number, height: numb
 
 export function releaseWaterfallCanvas(): void {
   resetPassbandFade();
+  if (levelFrame) { window.clearTimeout(levelFrame); levelFrame = 0; }
   if (wfHistory) { wfHistory.width = 0; wfHistory.height = 0; }
   wfHistory = null; wfHistoryCtx = null;
   wfImg = null; wfPixels = null; wfCanvas = null;
@@ -384,8 +415,9 @@ export function sliceDensityRow(row: Uint16Array, w: number, f0: number, f1: num
 	for (let x = 0; x < w; x++) {
 		const a = f0 + (x / w) * span;
 		const b = f0 + ((x + 1) / w) * span;
-		let i0 = Math.floor(a * len);
-		let i1 = Math.ceil(b * len);
+		if (b <= 0 || a >= 1 || !len) { dst[x] = 0; continue; }
+		let i0 = Math.floor(Math.max(0, a) * len);
+		let i1 = Math.ceil(Math.min(1, b) * len);
 		if (i1 <= i0) i1 = i0 + 1;
 		i0 = Math.max(0, Math.min(len - 1, i0));
 		i1 = Math.max(i0 + 1, Math.min(len, i1));
@@ -471,21 +503,22 @@ export function renderWaterfall(canvas: HTMLCanvasElement, maxDensity: number, r
   wfImgKey = imageKey;
   wfCanvas = canvas;
   wfNewestRow = rows[n - 1];
+  if (W <= 0 || H <= 0) return;
   const paintHeight = wfHistoryCtx ? scroll || H : H;
   const capacity = Math.min(H, Math.ceil(paintHeight / 8) * 8);
-  if (!wfImg || wfImg.width !== W || wfImg.height < paintHeight || wfImg.height > Math.max(16, capacity * 2)) {
-    wfImg = ctx.createImageData(W, capacity);
-    wfPixels = new Uint32Array(wfImg.data.buffer, wfImg.data.byteOffset, W * capacity);
+  if (!wfImg || wfImg.width !== W || wfImg.height < paintHeight || wfImg.height > H) {
+    const nextH = Math.max(capacity, Math.min(H, wfImg?.height ?? capacity));
+    wfImg = ctx.createImageData(W, nextH);
+    wfPixels = new Uint32Array(wfImg.data.buffer, wfImg.data.byteOffset, W * nextH);
   }
   const img = wfImg;
   const pixels = wfPixels!;
   if (scroll && !wfHistoryCtx) pixels.copyWithin(scroll * W, 0, (H - scroll) * W);
   const lut = waterfallLUT(wfPalette.get());
   const fixedBounds = rangeMode === 'fixed';
-  const fixedBottom = wfLoDbm.get() - (S.sdrMode ? displayOffset.get() : 0);
-  const fixedTop = wfHiDbm.get() - (S.sdrMode ? displayOffset.get() : 0);
-  const bgPixel = (255 << 24) | (parseInt(bg.slice(5, 7), 16) << 16)
-    | (parseInt(bg.slice(3, 5), 16) << 8) | parseInt(bg.slice(1, 3), 16);
+  const fixedBottom = wfLoDbm.get() - displayOffset.get();
+  const fixedTop = wfHiDbm.get() - displayOffset.get();
+  const bgPixel = parseHexColorToAbgr(bg);
   for (let y = 0; y < (scroll || H); y++) {
     // Newest row at TOP, older rows scroll down (top-down growth)
     const row = rows[n - 1 - Math.floor(y / rowHeight)];

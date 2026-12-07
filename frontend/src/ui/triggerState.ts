@@ -76,7 +76,10 @@ export function syncTriggerMode(next: string): void {
     const input = document.getElementById(field.id) as HTMLInputElement | HTMLSelectElement | null;
     if (input) setDomProperty(input, 'disabled', !canEditTrigger(key as TriggerKey));
     if (key === 'source' && input instanceof HTMLSelectElement) {
-      for (const option of input.options) setDomProperty(option, 'disabled', mode === 'std' && option.value !== 'bus' && option.value !== 'level');
+      for (const option of input.options) {
+        const reported = option.dataset.reported === 'true';
+        setDomProperty(option, 'disabled', reported || (mode === 'std' && option.value !== 'bus' && option.value !== 'level'));
+      }
     }
   }
   for (const id of ['btn-trg-capture', 'btn-trg-free', 'btn-trg-from-mkr', 'btn-trg-from-peak']) {

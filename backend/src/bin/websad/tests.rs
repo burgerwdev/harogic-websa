@@ -1470,12 +1470,16 @@ async fn latest_slots_replace_freq_and_trace_then_send_freq_first() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn initial_freq_is_sent_to_new_display_client() {
+async fn new_display_client_gets_the_cached_frequency_only_until_the_next_configuration() {
     let (app, url) = start_ws_server().await;
     app.state.lock().unwrap().last_freq = Some(b"FREQ-initial".to_vec());
     let mut ws = connect_ws(&url).await;
     wait_for_client(&app).await;
     assert_eq!(next_binary(&mut ws).await, b"FREQ-initial".to_vec());
+    app.state.lock().unwrap().configure_swp().unwrap();
+    let mut reconnected = connect_ws(&url).await;
+    reconnected.send(WsMessage::Text(json!({"cmd":"STATUS"}).to_string().into())).await.unwrap();
+    assert!(next_text(&mut reconnected).await["connected"].is_boolean());
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -2509,6 +2513,94 @@ fn vendor_swp_link_error_abandons_handle_and_auto_reopens() {
 }
 
 #[test]
+fn swp_bus_download_retries_the_current_device_and_reopens_after_eight_consecutive_errors() {
+    if !isolated_handoff_test("tests::swp_bus_download_retries_the_current_device_and_reopens_after_eight_consecutive_errors") { return; }
+    let faults = std::env::temp_dir().join(format!("swp_download_fault_{}", std::process::id()));
+    let _ = std::fs::remove_file(&faults);
+    let source = FAKE_SWP_SHIM.replace("/tmp/websa_fake_swp_fail.txt", faults.to_str().unwrap()) + r#"
+static int invalidations;
+extern "C" int san90_session_invalidate_v1(void*, int) { ++invalidations; return 0; }
+extern "C" int san90_session_finish_v1() { return 0; }
+extern "C" void download_stats(int* opens, int* closes, int* invalid) {
+    *opens = fake_opens; *closes = fake_closes; *invalid = invalidations;
+}
+"#;
+    let shim = compile_fake_swp_source("swp_download", &source);
+    let path = std::ffi::CString::new(shim.as_str()).unwrap();
+    let lib = unsafe { libc::dlopen(path.as_ptr(), libc::RTLD_NOW) };
+    assert!(!lib.is_null());
+    let ptr = unsafe { libc::dlsym(lib, c"download_stats".as_ptr()) };
+    assert!(!ptr.is_null());
+    let read: extern "C" fn(&mut i32, &mut i32, &mut i32) = unsafe { std::mem::transmute(ptr) };
+    let counts = || {
+        let (mut opens, mut closes, mut invalid) = (0, 0, 0);
+        read(&mut opens, &mut closes, &mut invalid);
+        (opens, closes, invalid)
+    };
+    let mut state = hardware_state(Some(shim));
+    assert!(state.fetch_sweep().1.starts_with(b"POWR"));
+    std::fs::write(&faults, "1 -11").unwrap();
+    assert!(state.fetch_sweep().1.is_empty());
+    assert!(state.fetch_sweep().1.starts_with(b"POWR"));
+    dispatch(&mut state, "SET_MODE", &json!({"mode":"rta"})).unwrap();
+    assert_eq!(counts(), (1, 1, 0), "a recovered download must allow a warm mode switch");
+    dispatch(&mut state, "SET_MODE", &json!({"mode":"std"})).unwrap();
+    assert!(state.fetch_sweep().1.starts_with(b"POWR"));
+
+    std::fs::write(&faults, "8 -11").unwrap();
+    for _ in 0..7 {
+        assert!(state.fetch_sweep().1.is_empty());
+    }
+    assert_eq!(counts(), (2, 1, 0));
+    assert!(state.fetch_sweep().1.is_empty());
+    assert_eq!(counts(), (2, 2, 1));
+    assert!(state.fetch_sweep().1.is_empty());
+    state.swp_retry_at = None;
+    assert!(state.fetch_sweep().1.starts_with(b"POWR"));
+    assert_eq!(counts(), (3, 2, 1));
+    drop(state);
+    unsafe { libc::dlclose(lib); }
+    std::fs::remove_file(faults).unwrap();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn harmonic_subscriber_receives_the_axis_and_power_after_internal_retunes() {
+    let shim = compile_fake_swp_source("harmonic_stream", &FAKE_SWP_SHIM.replace("= fail_next()", "= 0"));
+    let mut state = hardware_state(Some(shim));
+    state.swp.mode = "harmonic".into();
+    state.harm_f0 = 100e6;
+    state.harm_count = 2;
+    state.harm_span = 2e6;
+    let initial = state.freq_version;
+    let (app, url) = start_ws_server().await;
+    *app.state.lock().unwrap() = state;
+    app.display_version.store(initial, Ordering::Release);
+    let mut ws = connect_ws(&url).await;
+    wait_for_client(&app).await;
+    let stopping = Arc::new(AtomicBool::new(false));
+    let task = tokio::spawn(publisher(app, stopping.clone(), None));
+    let mut axes = Vec::new();
+    let mut powers = Vec::new();
+    let received = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match next_ws(&mut ws).await {
+                WsMessage::Binary(data) if data.starts_with(b"FREQ") || data.starts_with(b"POWR") => {
+                    let (kind, version, _, _) = decode_header(&data);
+                    if kind == "FREQ" { axes.push(version); } else { powers.push(version); }
+                }
+                WsMessage::Text(text) if serde_json::from_str::<Value>(&text).unwrap()["cmd"] == "HARM" => break,
+                _ => {}
+            }
+        }
+    }).await;
+    stopping.store(true, Ordering::Release);
+    task.await.unwrap().unwrap();
+    received.expect("publisher timed out before the harmonic result");
+    assert!(axes.iter().any(|v| u64::from(*v) > initial && powers.contains(v)),
+        "no matching retuned spectrum: FREQ={axes:?}, POWR={powers:?}");
+}
+
+#[test]
 fn hardware_gnss_snapshot_publishes_python_parity_fields() {
     let _guard = TEST_SWP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _ = std::fs::remove_file("/tmp/websa_fake_swp_fail.txt");
@@ -3016,6 +3108,75 @@ extern "C" void san90_rta_fake_stats_v1(int* o, int* c, int* r, int* wrong, uint
 }
 "#;
 
+#[test]
+fn rta_combined_read_tracks_packet_size_and_keeps_metadata_errors_local() {
+    if !isolated_handoff_test("tests::rta_combined_read_tracks_packet_size_and_keeps_metadata_errors_local") { return; }
+    let source = FAKE_RTA_SHIM.to_owned() + r#"
+struct Packet { uint32_t length; float scale, offset; uint64_t sequence; };
+static uint32_t length;
+static uint64_t sequence;
+static int fault, invalidations;
+extern "C" int rta_packet_fixture(uint32_t bytes, int stage) {
+    length = bytes; fault = stage; return invalidations;
+}
+extern "C" int san90_session_invalidate_v1(void*, int) { ++invalidations; return 0; }
+extern "C" int san90_session_finish_v1() { return 0; }
+extern "C" int san90_rta_packet_v1(void*, uint8_t* out, uint32_t cap, Packet* packet) {
+    *packet = {length, 0.5f, -120.0f, sequence};
+    if (!out) return 0;
+    if (cap < length) return -100;
+    for (uint32_t i = 0; i < length; ++i) out[i] = static_cast<uint8_t>(sequence);
+    return 0;
+}
+extern "C" int san90_rta_next_v3(void* p, double* freq, float* power, uint32_t capacity,
+        uint32_t* points, TriggerActual* trigger, uint8_t* samples, uint32_t cap, Packet* packet) {
+    if (fault == 2) { *points = 0; return -102; }
+    static_cast<FakeRta*>(p)->trigger.packet_index = 0;
+    permits = 1;
+    int status = san90_rta_next_v2(p, freq, power, capacity, points);
+    if (status || fault == 1) return status ? status : -102;
+    *trigger = static_cast<FakeRta*>(p)->trigger;
+    ++sequence;
+    return san90_rta_packet_v1(p, cap < length ? nullptr : samples, cap, packet);
+}
+"#;
+    let shim = compile_fake_swp_source("rta_packet_sizes", &source);
+    let path = std::ffi::CString::new(shim.as_str()).unwrap();
+    let lib = unsafe { libc::dlopen(path.as_ptr(), libc::RTLD_NOW) };
+    assert!(!lib.is_null());
+    let ptr = unsafe { libc::dlsym(lib, c"rta_packet_fixture".as_ptr()) };
+    assert!(!ptr.is_null());
+    let input: extern "C" fn(u32, i32) -> i32 = unsafe { std::mem::transmute(ptr) };
+    let mut params = hardware_state(None).rta_params();
+    let mut device = HardwareRta::start(shim, params.clone()).unwrap();
+    let next = |device: &HardwareRta, len, seq| {
+        let packet = device.next().unwrap().packet.unwrap();
+        assert_eq!((packet.samples.len(), packet.sequence), (len, seq));
+        assert!(packet.samples.iter().all(|&sample| sample == seq as u8));
+        packet.samples.capacity()
+    };
+    input(8192, 0);
+    next(&device, 8192, 1);
+    input(32, 0);
+    next(&device, 32, 2);
+    assert_eq!(next(&device, 32, 3), 32);
+    input(8192, 0);
+    next(&device, 8192, 4);
+    params.center += 1e6;
+    device.reconfigure(params).unwrap();
+    input(32, 0);
+    assert_eq!(next(&device, 32, 5), 32);
+    input(32, 1);
+    assert_eq!(device.next().err().unwrap().status, -102);
+    assert_eq!(input(32, 0), 0, "malformed packet invalidated the device");
+    next(&device, 32, 6);
+    input(32, 2);
+    assert_eq!(device.next().err().unwrap().status, -102);
+    assert_eq!(input(32, 0), 1, "acquisition failure did not invalidate the device");
+    drop(device);
+    unsafe { libc::dlclose(lib); }
+}
+
 fn with_fake_rta_symbol<T>(name: &[u8], use_symbol: impl FnOnce(*mut std::ffi::c_void) -> T) -> T {
     #[link(name = "dl")]
     unsafe extern "C" {
@@ -3278,4 +3439,57 @@ fn simulated_rta_never_claims_hardware_trigger_support() {
     assert_eq!(metadata["waiting"], Value::Null);
     assert_eq!(metadata["complete"], Value::Null);
     assert_eq!(metadata["frames"], 1);
+}
+
+#[test]
+fn rta_set_rbw_and_vbw_preserve_manual_mode_when_mode_omitted() {
+    let mut state = hardware_state(None);
+    state.swp.mode = "rta".into();
+    dispatch(&mut state, "SET_RBW", &json!({"mode": "manual", "rbw": 10_000.0})).unwrap();
+    assert_eq!(state.rta_rbw_mode, "manual");
+    assert_eq!(state.rta_rbw, 10_000.0);
+    dispatch(&mut state, "SET_RBW", &json!({"rbw": 25_000.0})).unwrap();
+    assert_eq!(state.rta_rbw_mode, "manual");
+    assert_eq!(state.rta_rbw, 25_000.0);
+
+    dispatch(&mut state, "SET_VBW", &json!({"mode": "manual", "vbw": 5_000.0})).unwrap();
+    assert_eq!(state.rta_vbw_mode, "manual");
+    assert_eq!(state.rta_vbw, 5_000.0);
+    dispatch(&mut state, "SET_VBW", &json!({"vbw": 12_000.0})).unwrap();
+    assert_eq!(state.rta_vbw_mode, "manual");
+    assert_eq!(state.rta_vbw, 12_000.0);
+}
+
+#[test]
+fn observe_peak_computes_exact_peak_and_floor_in_linear_time() {
+    let mut state = hardware_state(None);
+    let data = vec![-100.0f32, -80.0, -95.0, -10.0, -90.0, -85.0, -70.0, -60.0, -50.0, -40.0, f32::NAN];
+    state.observe_peak(&data, None);
+    assert_eq!(state.auto.last_peak, Some(-10.0));
+    assert_eq!(state.auto.last_floor, Some(-90.0));
+}
+
+#[test]
+fn set_mode_clears_stale_swp_timing_and_refclk_ppm() {
+    let mut state = hardware_state(None);
+    state.sweep_ms = 42.5;
+    state.sweep_ms_meas = 39.0;
+    state.sweep_timing_version = Some(5);
+    state.refclk_ppm = 1.25;
+    dispatch(&mut state, "SET_MODE", &json!({"mode": "rta"})).unwrap();
+    assert_eq!(state.sweep_ms, 0.0);
+    assert_eq!(state.sweep_ms_meas, 0.0);
+    assert!(state.sweep_timing_version.is_none());
+    assert_eq!(state.refclk_ppm, 0.0);
+}
+
+#[test]
+fn encode_rta_with_capacity_matches_encode_rta_byte_for_byte() {
+    let freq = [100e6, 100.5e6, 101e6];
+    let spec = [-90.0f32, -30.5, -88.25];
+    let wf = [10u16, 200, 4095, 1];
+    let a = encode_rta(7, &freq, &spec, &wf, 4095, 100e6, 101e6).unwrap();
+    let b = encode_rta_with_capacity(7, &freq, &spec, &wf, 4095, 100e6, 101e6, 128).unwrap();
+    assert_eq!(a, b);
+    assert!(b.capacity() >= a.len() + 128);
 }

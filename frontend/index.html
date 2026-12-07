@@ -123,8 +123,8 @@
       </div>
       <table class="marker-table" id="marker-table">
         <thead><tr>
-          <th style="width:9%;" data-i18n="mk_marker">Marker</th><th style="width:14%;" data-i18n="mk_mode">Mode</th>
-          <th style="width:37%;" data-i18n="mk_freq">Frequency / ΔFreq</th><th style="width:25%;" data-i18n="mk_amp">Amplitude / ΔPower</th><th style="width:15%;" data-i18n="mk_ref">Reference</th>
+          <th style="width:9%;" data-i18n="mk_marker">Marker</th><th style="width:13%;" data-i18n="mk_mode">Mode</th>
+          <th style="width:34%;" data-i18n="mk_freq">Frequency / ΔFreq</th><th style="width:23%;" data-i18n="mk_amp">Amplitude / ΔPower</th><th style="width:11%;" data-i18n="mk_ref">Reference</th><th style="width:10%;" data-i18n="mk_trace">Trace</th>
         </tr></thead>
         <tbody id="marker-tbody"></tbody>
       </table>
@@ -399,6 +399,10 @@
               <option value="16" selected data-i18n="avg_opt_16">16 (default)</option><option value="32">32</option><option value="64">64</option>
               <option value="128">128</option><option value="256">256</option><option value="0">∞</option>
             </select>
+            <select id="select-trace-avg-domain" data-action="set-trace-avg-domain" data-i18n="tip_avg_domain" data-i18n-attr="title">
+              <option value="log" selected data-i18n="avg_domain_log">Log (dB)</option>
+              <option value="power" data-i18n="avg_domain_power">Power (mW)</option>
+            </select>
             <span class="cur-val" id="trace-avg-status">-</span></div>
           <div class="param-row"><label data-i18n="smooth">Smooth</label>
             <select id="select-smooth" data-action="set-smooth" data-i18n="tip_select-smooth" data-i18n-attr="title">
@@ -498,10 +502,11 @@
             <button class="btn" data-action="mkr-valley-left">◀</button>
             <button class="btn" data-action="mkr-valley-right">▶</button></div>
           <div class="param-row"><label data-i18n="center_btn">Center</label>
-            <button class="btn" data-action="mkr-center" data-i18n="mkr_center">Mkr→Center</button></div>
+            <button class="btn" data-action="mkr-center" data-i18n="mkr_center">Mkr→Center</button>
+            <button class="btn" data-action="mkr-ref" data-i18n="mkr_ref" data-i18n-title="tip_mkr_ref">Mkr→Ref</button></div>
           <div class="param-row"><label data-i18n="pk_list">Pk List</label>
             <input type="number" id="input-peakthr" value="-80" step="1" min="-150" max="0" data-i18n="tip_peakthr" data-i18n-attr="title"
-                   title="Peak threshold (dBm); Auto = global peak - 50dB, manual edit keeps your value"><span class="cur-val">dBm</span>
+                   title="Peak threshold in the active trace unit"><span class="cur-val" id="peak-threshold-unit">dBm</span>
             <button class="btn" id="btn-peakthr-auto" data-action="peakthr-auto" data-i18n="pk_auto" title="Re-enable auto threshold (peak-50dB)">Auto</button>
             <button class="btn" id="btn-peaklist" data-action="toggle-peaklist" data-i18n="pk_off" data-i18n-title="tip_btn-peaklist">Off</button>
             <button class="btn" data-action="export-peaks-csv" data-i18n="export_csv" data-i18n-title="tip_export_peaks_csv">CSV</button></div>
@@ -713,7 +718,7 @@
           <span class="gh-toggle panel-toggle" data-action="toggle-group" data-i18n="tip_collapse_panel" data-i18n-attr="title" title="Collapse / Expand panel">-</span>
         </div>
         <div class="group-body">
-          <div class="param-row"><label data-i18n="rbw">RBW</label><input type="number" id="input-rbw" value="300" step="any" data-i18n="tip_input-rbw" data-i18n-attr="title">
+          <div class="param-row"><label for="input-rbw" data-i18n="rbw_control">RBW</label><input type="number" id="input-rbw" value="300" step="any" data-i18n="tip_input-rbw" data-i18n-attr="title">
             <div class="unit-btn-group" id="unit-rbw-group"></div></div>
           <div class="param-row"><label></label>
             <select id="select-rbw-mode" data-action="apply-rbw" data-i18n="tip_select-rbw-mode" data-i18n-attr="title">
@@ -905,7 +910,7 @@
       <span class="info-label">2026 © HAROGIC WebSA</span>
       <a class="version-tag-link" href="/static/dist/legal.html" target="_blank" rel="noopener" data-i18n="license_link" title="Apache-2.0 License">License</a>
       <a class="version-tag-link" href="/static/dist/legal/__WEBSA_SOURCE_ARCHIVE__" download data-i18n="source_code" title="__WEBSA_SOURCE_ID__">Source</a>
-      <span class="version-tag" data-i18n="tip_version" data-i18n-attr="title">v1.12.34 by <a class="version-tag-link" href="https://space.bilibili.com/28447213" target="_blank" rel="noopener">好奇牛马</a></span>
+      <span class="version-tag" data-i18n="tip_version" data-i18n-attr="title">v1.12.35 by <a class="version-tag-link" href="https://space.bilibili.com/28447213" target="_blank" rel="noopener">好奇牛马</a></span>
     </div>
   </div>
 </div>

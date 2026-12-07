@@ -1,5 +1,6 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as S from '../core/store';
+import { processTraces, applyTraceMode, invalidateAllTraces } from '../dsp/traces';
 import { initTrigger } from '../ui/trigger';
 import { resetTrigger, syncTriggerMode, confirmTriggerFromStatus, triggerFields, trigLevel, validTriggerValue } from '../ui/triggerState';
 import { beginHardwareCapture, confirmTriggerMetadata, noteFrameArrived, prepareTriggerFrame, releaseHardwareCapture, resetTriggerConnection, resetTriggerRuntime, triggerHeld, triggerMissed } from '../ui/triggerEvents';
@@ -36,7 +37,7 @@ beforeEach(() => {
   document.activeElement instanceof HTMLElement && document.activeElement.blur();
   syncTriggerMode('std'); resetTrigger();
   for (const trace of S.traces) { trace.raw = null; trace.powers = null; }
-  S.setRtaMode(false); S.setRtaData(null); S.setActiveTraceIdx(0);
+  S.setRtaMode(false); S.setRtaData(null); S.setSwpPower(null); S.setActiveTraceIdx(0);
   S.markers.forEach((marker) => { marker.enabled = false; marker.idx = 0; });
   displayOffset.set(0); status();
 });
@@ -120,14 +121,36 @@ describe('trigger parameters and controls', () => {
     expect(validTriggerValue('retrigger', '65535')).toBe(65535);
   });
   it('uses the active marker and raw current-mode dBm for both threshold helpers', () => {
-    S.traces[0].raw = new Float32Array([-90, -20, -35]); S.traces[0].powers = new Float32Array([10, 20, 30]);
-    S.markers[0].enabled = true; S.markers[0].idx = 0; S.markers[1].enabled = true; S.markers[1].idx = 2; S.setActiveMkrId(2);
+    processTraces(Float32Array.of(-90, -20, -35));
+    S.traces[0].powers = Float32Array.of(10, 20, 30);
+    Object.assign(S.markers[0], { enabled: true, mode: 'NORMAL', idx: 0 });
+    Object.assign(S.markers[1], { enabled: true, mode: 'NORMAL', idx: 2 });
+    S.setActiveMkrId(2);
     displayOffset.set(80); click('btn-trg-from-mkr'); expect(trigLevel.get()).toBe(-35);
     click('btn-trg-from-peak'); expect(trigLevel.get()).toBe(-30);
     syncTriggerMode('rta'); status();
     S.setRtaData({ ver: 1, freq: new Float64Array([1, 2, 3]), spec: new Float32Array([-80, -40, -45]), wfRow: new Uint16Array(1), maxDensity: 1, startHz: 1, stopHz: 3 });
     click('btn-trg-from-mkr'); expect(trigLevel.get()).toBe(-45);
     click('btn-trg-from-peak'); expect(trigLevel.get()).toBe(-50);
+  });
+  it('uses live SWP power for Pk-10 while the marker keeps its frozen native level', () => {
+    const trace = S.traces[0];
+    applyTraceMode(trace, 'CLEAR_WRITE');
+    S.setFreqArray(Float64Array.of(1e6, 2e6, 3e6));
+    Object.assign(S.markers[0], { enabled: true, mode: 'NORMAL', idx: 1, traceId: null });
+    S.setActiveMkrId(1);
+    processTraces(Float32Array.of(-95, -20, -95));
+    applyTraceMode(trace, 'VIEW');
+    processTraces(Float32Array.of(-95, -80, -95));
+
+    expect(trace.powers?.[1]).toBe(-20);
+    click('btn-trg-from-mkr'); expect(send).toHaveBeenLastCalledWith({ cmd: 'SET_TRIGGER', level: -20 });
+    click('btn-trg-from-peak'); expect(send).toHaveBeenLastCalledWith({ cmd: 'SET_TRIGGER', level: -90 });
+
+    invalidateAllTraces();
+    vi.mocked(send).mockClear();
+    click('btn-trg-from-peak'); expect(send).not.toHaveBeenCalled();
+    applyTraceMode(trace, 'CLEAR_WRITE');
   });
   it('resets hold and private phase on Free Run, Escape and preset reset', () => {
     click('btn-trg-capture'); expect(S.trigWaiting).toBe(true);

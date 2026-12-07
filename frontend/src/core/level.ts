@@ -47,8 +47,15 @@ export function levelUnit(): LevelUnit {
  * differences are never converted - that is why the offset must not be added there.
  */
 export function fmtReadoutLevel(dbm: number, digits = 2): string {
+  if (!Number.isFinite(dbm)) return '-';
   if (displayUnit.get() === 'dB') return dbm.toFixed(digits) + ' dB';
   return fmtLevel(dbm, digits);
+}
+
+export function fmtReadoutLevelFor(val: number, relativeDb: boolean, digits = 2): string {
+  if (!Number.isFinite(val)) return '-';
+  if (relativeDb) return val.toFixed(digits) + ' dB';
+  return fmtLevel(val, digits);
 }
 
 /**

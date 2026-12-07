@@ -1,20 +1,19 @@
 // Spectrum rendering main module: grid/traces/markers/OSD/3dB/peak marks
 import * as S from '../core/store';
 import { centerHz, spanHz } from '../ui/freqState';
-import { getDisplayTop, getDisplayRange } from '../ui/displayRef';
+import { getDisplayTop, getDisplayRange, levelAxisOffset } from '../ui/displayRef';
 import { ctx, onCanvasResize, pixelRatio, W, H } from '../core/store';
-import { getX, getY, plotRect, plottableLevel } from './plot';
+import { getX, getY, markerX, plotRect, plottableLevel } from './plot';
 import { previewFreqWindow, previewLevelWindow, yAxisTransform } from '../ui/axisDrag';
 import { canvasColors, isLightTheme } from '../core/theme';
 import { t } from '../core/i18n';
 import { formatFreqHz, fmtAxis, fmtF } from '../core/fmt';
-import { getDisplayPowers } from '../dsp/peaks';
+import { getDisplayPowers, getMarkerPowers, getTraceDisplay, isMarkerRelativeDb } from '../dsp/peaks';
 import { getActiveAbsolutePowers } from '../dsp/absoluteTrace';
 import { trigLevel, trigSource } from '../ui/triggerState';
-import { smoothForDisplay } from '../dsp/smooth';
-import { markerFreqHz } from '../core/markerCommon';
-import { autoPeakThr, updatePeakTable, renderPeakMarks, peakListOn } from './peaklist';
-import { updateMarkerTable } from './markerTable';
+import { clampBin, markerDisplayFreqHz, markerFreqHz } from '../core/markerCommon';
+import { syncPeakThresholdEditor, autoPeakThr, updatePeakTable, renderPeakMarks, peakListOn } from './peaklist';
+import { formatSignedDeltaDb, formatSignedDeltaFreq, updateMarkerTable } from './markerTable';
 import { renderAmp } from '../meas/amplitude';
 import { renderChannel, updateChanTable } from '../meas/channel';
 import { renderWaterfall, renderWaterfallOverlay, releaseWaterfallCanvas } from './waterfall';
@@ -24,13 +23,13 @@ import { getViewRenderer, registerViewRenderer } from './registry';
 import { buildLimitArray, evaluateAgainst, violationRuns, type LimitEval } from '../dsp/limits';
 import { pushStatus, renderStatusBlocks, resetStatusBlocks } from './statusStack';
 import { rtaDensContrast, rtaDensWidth, rtaDensLayers, rtaDensSource, rtaHalflife, waterfallOn } from '../ui/waterfallState';
-import { rasterDensity, rasterSparseDensity, densityLevelPlacement, densityLut, densityPalette, paintDensity, paintProbabilityDensity, probabilityColour, MAX_DENSITY, type DensityGrid, type DensityPalette, type DensityRasterBounds } from '../dsp/rtaDensity';
+import { rasterDensity, rasterSparseDensity, densityLevelPlacement, densityLut, densityPalette, paintDensity, paintProbabilityDensity, MAX_DENSITY, type DensityGrid, type DensityPalette, type DensityRasterBounds } from '../dsp/rtaDensity';
 import { DensityRelease } from '../dsp/densityRelease';
 import { DensityTexture } from './densityTexture';
 import { TraceTexture } from './traceTexture';
 import { sameFrequencyGrid, visibleBinRange } from '../dsp/grid';
 import { displayOffset, displayUnit, smoothBins } from '../ui/displayState';
-import { fmtAxisLevel, fmtReadoutLevel } from '../core/level';
+import { fmtAxisLevel, fmtLevel, fmtReadoutLevel, fmtReadoutLevelFor } from '../core/level';
 import { getCapture, getView, isZoomed } from '../ui/spectrumViewport';
 import { getMarqueePreview } from '../ui/spectrumZoomGestures';
 import { renderSpectrumZoomOverview } from './zoomOverview';
@@ -52,7 +51,7 @@ function cur() {
     centerHz: centerHz.get(), spanHz: spanHz.get(),
     dbPerDiv: lv ? lv.range / S.totalDivs : getDisplayRange() / S.totalDivs,
     displayRef: lv ? lv.ref : getDisplayTop(),
-    displayOffset: displayOffset.get(), displayUnit: displayUnit.get(), viewMode: S.viewMode,
+    displayUnit: displayUnit.get(), viewMode: S.viewMode,
     measOn: S.measOn, measTabSel: S.measTabSel, traces: S.traces, markers: S.markers,
     activeMkrId: S.activeMkrId, freqArray: S.freqArray, m3dB: S.m3dB, harm: S.harm,
     ampRes: S.ampRes, peakListOn: peakListVisible.get(), smoothBins: smoothBins.get(),
@@ -102,7 +101,7 @@ function paintFreqRow(ctx: CanvasRenderingContext2D, lo: number, hi: number, col
 }
 
 function drawMarqueeOverlay(ctx = S.ctx) {
-  if (ctx === S.ctx && S.rtaMode && spectrumOverlay()) return;
+  if (ctx === S.ctx && spectrumOverlay()) return;
   const m = getMarqueePreview();
   if (!m) return;
   const view = previewFreqWindow() ?? getView();
@@ -172,11 +171,12 @@ export function renderGrid() {
 
 export function renderTraceLine(t: S.TraceState) {
   if (!t.powers || t.mode === 'OFF') return;
+  const n = t.powers.length;
+  if (n < 2) return;
   const col = canvasColors();
   const p = plotRect();
   ctx.save();
   ctx.beginPath(); ctx.rect(p.x, p.y, p.w, p.h); ctx.clip();
-  const n = t.powers.length;
   ctx.strokeStyle = col.traces[t.id - 1] || col.traces[0];
   ctx.lineWidth = 1.5;
   ctx.beginPath();
@@ -184,15 +184,22 @@ export function renderTraceLine(t: S.TraceState) {
   let pen = false;
   const view = previewFreqWindow() ?? (isZoomed() ? getView() : getCapture());
   const freq = S.freqArray;
-  const [first, end] = view && freq ? visibleBinRange(freq, view.lo, view.hi) : [0, n];
-  // Adaptive smoothing uses the full frame, as do marker/readout levels. A slice-local
-  // percentile changes the apparent amplitude when the viewport moves.
-  const data = smoothBins.get() > 1 ? smoothForDisplay(t.powers, t.mode) : t.powers;
   const nativeAxis = freq && freq.length === n ? freq : null;
+  const [first, end] = view && nativeAxis ? visibleBinRange(nativeAxis, view.lo, view.hi) : [0, n];
+  // A viewport-local smoothing percentile would change the apparent amplitude while panning.
+  const data = getTraceDisplay(t) ?? t.powers;
   const axisFirst = nativeAxis ? nativeAxis[0] : 0;
   const axisLast = nativeAxis ? nativeAxis[n - 1] : n - 1;
+  const axisSpan = axisLast - axisFirst;
+  if (!(axisSpan > 0)) { ctx.restore(); return; }
   const xFirst = getX(0, n);
-  const xScale = (getX(n - 1, n) - xFirst) / (axisLast - axisFirst);
+  const xScale = (getX(n - 1, n) - xFirst) / axisSpan;
+  const yTop = getDisplayTop(), yRange = getDisplayRange(), yOff = levelAxisOffset(t.isNormalized && !!t.reference);
+  const yT = yAxisTransform(), yScale = p.h / yRange;
+  const yAt = (v: number) => {
+    const raw = p.y + (yTop - (v + yOff)) * yScale;
+    return yT ? p.y + (raw - p.y) * yT.sy + yT.dyFrac * p.h : raw;
+  };
   const after = Math.min(n, end);
   let i = first;
   while (i < after) {
@@ -215,7 +222,7 @@ export function renderTraceLine(t: S.TraceState) {
       if (index === previous) continue;
       previous = index;
       const x = xFirst + ((nativeAxis ? nativeAxis[index] : index) - axisFirst) * xScale;
-      const y = getY(data[index]);
+      const y = yAt(data[index]);
       if (!pen) { path.moveTo(x, y); pen = true; } else path.lineTo(x, y);
     }
   }
@@ -255,93 +262,106 @@ function render3dB(powers: Float32Array) {
   ctx.restore();
 }
 
-function renderMarkersOnCanvas(powers: Float32Array) {
+function renderMarkersOnCanvas(powers: Float32Array | null, c2d: CanvasRenderingContext2D = ctx) {
   const c = cur();
   const col = canvasColors();
-  const n = powers.length;
   const p = plotRect();
-  ctx.save();
-  ctx.beginPath(); ctx.rect(p.x, p.y, p.w, p.h); ctx.clip();
+  c2d.save();
+  c2d.beginPath(); c2d.rect(p.x, p.y, p.w, p.h); c2d.clip();
+  let deltaRow = 0;
   c.markers.forEach((m, mi) => {
     if (!m.enabled || m.mode === 'OFF') return;
-    const idx = Math.min(m.idx, n - 1);
-    const v = powers[idx];
-    const x = getX(idx, n);
+    const mp = m.traceId != null ? getMarkerPowers(m) : (powers ?? getMarkerPowers(m));
+    if (!mp || !mp.length) return;
+    const n = mp.length;
+    const idx = clampBin(m.idx, n);
+    const v = mp[idx];
+    const x = markerX(m, n);
     const isActive = m.id === c.activeMkrId;
     const mcol = col.markerColors[mi] || col.marker;
-    ctx.strokeStyle = mcol;
-    ctx.globalAlpha = isActive ? 0.6 : 0.45;
-    ctx.setLineDash([3, 4]);
-    ctx.lineWidth = isActive ? 1.6 : 1;
-    ctx.beginPath(); ctx.moveTo(x, p.y); ctx.lineTo(x, p.y + p.h); ctx.stroke();
-    ctx.setLineDash([]);
-    ctx.globalAlpha = 1;
+    c2d.strokeStyle = mcol;
+    c2d.globalAlpha = isActive ? 0.6 : 0.45;
+    c2d.setLineDash([3, 4]);
+    c2d.lineWidth = isActive ? 1.6 : 1;
+    c2d.beginPath(); c2d.moveTo(x, p.y); c2d.lineTo(x, p.y + p.h); c2d.stroke();
+    c2d.setLineDash([]);
+    c2d.globalAlpha = 1;
     if (isFinite(v)) {
-      const y = getY(v);
-      const isV = idx > 0 && idx < n - 1 && v <= powers[idx - 1] && v <= powers[idx + 1];
-      const isPk = idx > 0 && idx < n - 1 && v >= powers[idx - 1] && v >= powers[idx + 1];
-      const yd = (isV && !isPk) ? y + 15 : y - 15;
-      ctx.fillStyle = mcol;
-      ctx.beginPath();
-      ctx.moveTo(x, yd - 7); ctx.lineTo(x + 5, yd); ctx.lineTo(x, yd + 7); ctx.lineTo(x - 5, yd);
-      ctx.closePath(); ctx.fill();
+      const y = getY(v, isMarkerRelativeDb(m));
+      const isV = idx > 0 && idx < n - 1 && v <= mp[idx - 1] && v <= mp[idx + 1];
+      const isPk = idx > 0 && idx < n - 1 && v >= mp[idx - 1] && v >= mp[idx + 1];
+      const rawYd = (isV && !isPk) ? y + 15 : y - 15;
+      const yd = Math.max(p.y + 8, Math.min(p.y + p.h - 8, rawYd));
+      c2d.fillStyle = mcol;
+      c2d.beginPath();
+      c2d.moveTo(x, yd - 7); c2d.lineTo(x + 5, yd); c2d.lineTo(x, yd + 7); c2d.lineTo(x - 5, yd);
+      c2d.closePath(); c2d.fill();
       if (isActive) {
-        ctx.strokeStyle = col.text;
-        ctx.lineWidth = 1.4;
-        ctx.beginPath();
-        ctx.moveTo(x, yd - 8); ctx.lineTo(x + 6, yd); ctx.lineTo(x, yd + 8); ctx.lineTo(x - 6, yd);
-        ctx.closePath(); ctx.stroke();
-        ctx.lineWidth = 1;
+        c2d.strokeStyle = col.text;
+        c2d.lineWidth = 1.4;
+        c2d.beginPath();
+        c2d.moveTo(x, yd - 8); c2d.lineTo(x + 6, yd); c2d.lineTo(x, yd + 8); c2d.lineTo(x - 6, yd);
+        c2d.closePath(); c2d.stroke();
+        c2d.lineWidth = 1;
       }
-      ctx.font = 'bold 11px monospace';
-      ctx.textAlign = x > p.x + p.w - 60 ? 'right' : 'left';
-      ctx.fillStyle = mcol;
+      c2d.font = 'bold 11px monospace';
+      c2d.textAlign = x > p.x + p.w - 60 ? 'right' : 'left';
+      c2d.fillStyle = mcol;
       let ly = yd - 10;
-      if (ly < p.y + 8) ly = yd + 14;
+      if (ly < p.y + 10) ly = yd + 14;
       if (isV && !isPk) {
         ly = yd + 18;
         if (ly > p.y + p.h - 4) ly = yd - 12;
       }
-      ctx.fillText(`M${m.id}`, x + (x > p.x + p.w - 60 ? -8 : 8), ly);
+      const tag = m.traceId != null ? `M${m.id}[T${m.traceId}]` : `M${m.id}`;
+      c2d.fillText(tag, x + (x > p.x + p.w - 60 ? -8 : 8), ly);
     }
     if (m.mode === 'DELTA') {
       const ref = c.markers.find(x => x.id === m.refId);
-      if (ref && ref.enabled) {
-        const xr = getX(Math.min(ref.idx, n - 1), n);
-        ctx.strokeStyle = 'rgba(255,255,255,0.35)';
-        ctx.setLineDash([2, 5]);
-        ctx.beginPath(); ctx.moveTo(xr, p.y); ctx.lineTo(xr, p.y + p.h); ctx.stroke();
-        ctx.setLineDash([]);
-        drawDimLine(x, xr, p, m, ref);
+      if (ref && ref.id !== m.id && ref.enabled && ref.mode !== 'OFF') {
+        const rp = ref.traceId != null ? getMarkerPowers(ref) : (powers ?? getMarkerPowers(ref));
+        if (!rp?.length) return;
+        const xr = markerX(ref, rp.length);
+        c2d.save();
+        c2d.strokeStyle = col.axis;
+        c2d.globalAlpha = 0.45;
+        c2d.setLineDash([2, 5]);
+        c2d.beginPath(); c2d.moveTo(xr, p.y); c2d.lineTo(xr, p.y + p.h); c2d.stroke();
+        c2d.restore();
+        drawDimLine(x, xr, p, m, ref, deltaRow++, c2d);
       }
     }
   });
-  ctx.restore();
+  c2d.restore();
 }
 
-function drawDimLine(x1: number, x2: number, p: { x: number; y: number; w: number; h: number }, m: any, ref: any) {
+function drawDimLine(
+  x1: number, x2: number, p: { x: number; y: number; w: number; h: number },
+  m: S.MarkerState, ref: S.MarkerState, row = 0, c2d: CanvasRenderingContext2D = ctx,
+) {
+  if ((x1 < p.x && x2 < p.x) || (x1 > p.x + p.w && x2 > p.x + p.w)) return;
   const col = canvasColors();
   const xL = Math.min(x1, x2), xR = Math.max(x1, x2);
-  const yLine = p.y + 14;
-  const df = Math.abs(markerFreqHz(m.idx) - markerFreqHz(ref.idx));
-  ctx.save();
-  ctx.strokeStyle = col.axis;
-  ctx.fillStyle = col.axis;
-  ctx.lineWidth = 1;
-  ctx.setLineDash([4, 3]);
-  ctx.beginPath();
-  ctx.moveTo(xL, p.y); ctx.lineTo(xL, yLine);
-  ctx.moveTo(xR, p.y); ctx.lineTo(xR, yLine);
-  ctx.stroke();
-  ctx.setLineDash([]);
-  ctx.beginPath();
-  ctx.moveTo(xL, yLine); ctx.lineTo(xR, yLine);
-  ctx.moveTo(xL - 5, yLine); ctx.lineTo(xL + 5, yLine);
-  ctx.moveTo(xR - 5, yLine); ctx.lineTo(xR + 5, yLine);
-  ctx.stroke();
-  const label = 'Δ' + formatFreqHz(df);
-  ctx.font = 'bold 10px monospace';
-  const tw = ctx.measureText(label).width;
+  const yLine = p.y + 14 + row * 16;
+  const df = markerDisplayFreqHz(m) - markerDisplayFreqHz(ref);
+  c2d.save();
+  c2d.strokeStyle = col.axis;
+  c2d.fillStyle = col.axis;
+  c2d.lineWidth = 1;
+  c2d.setLineDash([4, 3]);
+  c2d.beginPath();
+  c2d.moveTo(xL, p.y); c2d.lineTo(xL, yLine);
+  c2d.moveTo(xR, p.y); c2d.lineTo(xR, yLine);
+  c2d.stroke();
+  c2d.setLineDash([]);
+  c2d.beginPath();
+  c2d.moveTo(xL, yLine); c2d.lineTo(xR, yLine);
+  c2d.moveTo(xL - 5, yLine); c2d.lineTo(xL + 5, yLine);
+  c2d.moveTo(xR - 5, yLine); c2d.lineTo(xR + 5, yLine);
+  c2d.stroke();
+  const label = formatSignedDeltaFreq(df);
+  c2d.font = 'bold 10px monospace';
+  const tw = c2d.measureText(label).width;
   let cx = (xL + xR) / 2;
   cx = Math.max(p.x + tw / 2 + 2, Math.min(p.x + p.w - tw / 2 - 2, cx));
   const lx = cx - tw / 2 - 2, rx = cx + tw / 2 + 2;
@@ -349,15 +369,15 @@ function drawDimLine(x1: number, x2: number, p: { x: number; y: number; w: numbe
     cx = Math.min(p.x + p.w - tw / 2 - 2, xR + 12 + tw / 2);
   }
   const ty = yLine - 3;
-  ctx.fillStyle = col.labelBg;
-  ctx.fillRect(cx - tw / 2 - 3, ty - 8, tw + 6, 11);
-  ctx.strokeStyle = col.labelBorder;
-  ctx.lineWidth = 0.8;
-  ctx.strokeRect(cx - tw / 2 - 3, ty - 8, tw + 6, 11);
-  ctx.fillStyle = col.text;
-  ctx.textAlign = 'center'; ctx.textBaseline = 'bottom';
-  ctx.fillText(label, cx, ty);
-  ctx.restore();
+  c2d.fillStyle = col.labelBg;
+  c2d.fillRect(cx - tw / 2 - 3, ty - 8, tw + 6, 11);
+  c2d.strokeStyle = col.labelBorder;
+  c2d.lineWidth = 0.8;
+  c2d.strokeRect(cx - tw / 2 - 3, ty - 8, tw + 6, 11);
+  c2d.fillStyle = col.text;
+  c2d.textAlign = 'center'; c2d.textBaseline = 'bottom';
+  c2d.fillText(label, cx, ty);
+  c2d.restore();
 }
 
 // ---- Top-left plot text stack -------------------------------------------------------------
@@ -432,7 +452,11 @@ function tlY(line: number): number {
  * and the external offset. The function draws nothing while the pointer is outside the plot.
  */
 function renderCursorReadout(ctx = S.ctx) {
-  if (ctx === S.ctx && S.rtaMode && spectrumOverlay()) return;
+  if (S.viewMode === 'harm' || S.viewMode === 'pnm') {
+    if (S.canvas.dataset.cursor !== '') S.canvas.dataset.cursor = '';
+    return;
+  }
+  if (ctx === S.ctx && spectrumOverlay()) return;
   const idx = S.plotCursorIdx;
   const powers = getDisplayPowers();
   const usable = idx !== null && !!powers && powers.length > 1;
@@ -458,38 +482,45 @@ function renderCursorReadout(ctx = S.ctx) {
   ctx.fillText(text, x + 2, y + 12);
 }
 
-function renderOSD(powers: Float32Array) {
+function renderOSD(powers: Float32Array | null, c2d: CanvasRenderingContext2D = ctx) {
   const c = cur();
   const col = canvasColors();
   const active = c.markers.filter(m => m.enabled && m.mode !== 'OFF');
   if (!active.length) return;
   const p = plotRect();
-  ctx.font = '11px monospace';
-  ctx.textAlign = 'left';
-  ctx.textBaseline = 'top';
+  c2d.font = '11px monospace';
+  c2d.textAlign = 'left';
+  c2d.textBaseline = 'top';
   const top = tlY(topLeftLines().osd);
   let line = 0;
   active.forEach(m => {
+    const mp = m.traceId != null ? getMarkerPowers(m) : (powers ?? getMarkerPowers(m));
+    if (!mp || !mp.length) return;
     const cy = top + line * TL_LINE;
-    const idx = Math.min(m.idx, powers.length - 1);
-    const f = markerFreqHz(idx), a = powers[idx];
+    const idx = clampBin(m.idx, mp.length);
+    const f = markerDisplayFreqHz(m, idx), a = mp[idx];
+    const relM = isMarkerRelativeDb(m);
+    const lvl = fmtReadoutLevelFor(a, relM);
+    const tag = m.traceId != null ? `M${m.id}[T${m.traceId}]` : `M${m.id}`;
     let txt: string;
     if (m.mode === 'NORMAL') {
-      // Match marker-table units and external offset; relative values remain raw dB.
-      txt = `M${m.id} ${formatFreqHz(f)}  ${fmtReadoutLevel(a)}`;
+      txt = `${tag} ${formatFreqHz(f)}  ${lvl}`;
     } else if (m.mode === 'DELTA') {
       const ref = c.markers.find(x => x.id === m.refId);
-      if (ref) {
-        const rf = markerFreqHz(Math.min(ref.idx, powers.length - 1));
-        const ra = powers[Math.min(ref.idx, powers.length - 1)];
-        txt = `M${m.id} Δ${formatFreqHz(Math.abs(f - rf))}  Δ${(a - ra).toFixed(2)}dB`;
-      } else txt = `M${m.id}`;
-    } else txt = `M${m.id}`;
-    ctx.strokeStyle = col.osdStroke;
-    ctx.lineWidth = 3;
-    ctx.strokeText(txt, p.x + 8, cy);
-    ctx.fillStyle = col.osdFill;
-    ctx.fillText(txt, p.x + 8, cy);
+      if (ref && ref.id !== m.id && ref.enabled && ref.mode !== 'OFF') {
+        const rp = ref.traceId != null ? getMarkerPowers(ref) : (powers ?? getMarkerPowers(ref));
+        const rIdx = rp && rp.length ? clampBin(ref.idx, rp.length) : clampBin(ref.idx, mp.length);
+        const rf = markerDisplayFreqHz(ref, rIdx);
+        const ra = rp && rp.length ? rp[rIdx] : NaN;
+        const sameDomain = relM === isMarkerRelativeDb(ref);
+        txt = `${tag} ${formatSignedDeltaFreq(f - rf)}  ${sameDomain ? formatSignedDeltaDb(a - ra) : 'Δ-'}`;
+      } else txt = `${tag} ${formatFreqHz(f)}  ${lvl}`;
+    } else txt = tag;
+    c2d.strokeStyle = col.osdStroke;
+    c2d.lineWidth = 3;
+    c2d.strokeText(txt, p.x + 8, cy);
+    c2d.fillStyle = col.osdFill;
+    c2d.fillText(txt, p.x + 8, cy);
     line++;
   });
 }
@@ -535,15 +566,34 @@ function renderLimits() {
   ctx.clip();
   // Draw the limit line and PASS/FAIL status; retain overlay geometry for diagnostics.
   const runs = violationRuns(powers, lim, S.limits.tol);
-  // Dashed limit line itself
   ctx.setLineDash([6, 4]);
   ctx.lineWidth = 1.5;
   ctx.strokeStyle = '#ffb300';
+  const yTop = getDisplayTop(), yRange = getDisplayRange(), yOff = displayOffset.get();
+  const yT = yAxisTransform(), yScale = p.h / yRange;
+  const yAt = (v: number) => {
+    const raw = p.y + (yTop - (v + yOff)) * yScale;
+    return yT ? p.y + (raw - p.y) * yT.sy + yT.dyFrac * p.h : raw;
+  };
+  const x0 = getX(0, n), xSpan = getX(n - 1, n) - x0;
+  const f0 = freq[0], fSpan = freq[n - 1] - f0;
   ctx.beginPath();
-  for (let i = 0; i < n; i++) {
-    const x = getX(i, n);
-    const y = getY(lim[i]);
-    if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+  if (fSpan > 0 && n > 64) {
+    const sorted = [...S.limits.points].sort((a, b) => a.freqHz - b.freqHz);
+    const xOfHz = (hz: number) => x0 + (hz - f0) / fSpan * xSpan;
+    ctx.moveTo(x0, yAt(lim[0]));
+    for (const pt of sorted) {
+      if (pt.freqHz > f0 && pt.freqHz < freq[n - 1]) {
+        ctx.lineTo(xOfHz(pt.freqHz), yAt(pt.level));
+      }
+    }
+    ctx.lineTo(x0 + xSpan, yAt(lim[n - 1]));
+  } else {
+    for (let i = 0; i < n; i++) {
+      const x = getX(i, n);
+      const y = yAt(lim[i]);
+      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    }
   }
   ctx.stroke();
   ctx.restore();
@@ -576,7 +626,6 @@ function viewContext() {
 
 /** RTA/SDR view: the real-time trace, trigger overlay, limits and the table swaps. */
 function renderRtaView() {
-
     renderRta();
     renderTriggerLevel();                           // outside renderRta: still drawn when the
     renderTriggerOverlay();                         // canvas is empty while waiting
@@ -584,9 +633,6 @@ function renderRtaView() {
     if (S.badData) pushStatus({ lines: [`!${t('bad_data')}`], accent: '#ff7043' });
     renderWaterfallIfOn();
     const rp = getDisplayPowers();
-    // The RTA/SDR path needs the same auto peak threshold as the swept path, otherwise the
-    // marker peak-search uses the swept (or HTML default) threshold and jumps onto the noise
-    // floor instead of the signal.
     if (rp) autoPeakThr(rp);
     if (waterfallOn.get()) {
       ['marker-table', 'peak-table', 'harmonic-table', 'pnm-table'].forEach((id) => {
@@ -605,9 +651,14 @@ function renderRtaView() {
       if (pt) pt.style.display = 'none';   // pk list off -> no leftover peak table
       updateMarkerTable(rp);
     }
+    if (S.rtaData && S.freqArray && !spectrumOverlay()) {
+      renderMarkersOnCanvas(rp);
+      renderOSD(rp);
+    }
   }
 
 export function renderAll() {
+  syncPeakThresholdEditor();
   validateSdrBadgeDrag();
   const c = cur();
   if (!S.rtaMode || !S.rtaDensity2d || !(rtaHalflife.get() > 0) || rtaDensLayers.get() === 'trace') releaseRtaDensityRaster();
@@ -631,33 +682,23 @@ export function renderAll() {
   renderGrid();
   c.traces.forEach(t => renderTraceLine(t));
   const powers = getDisplayPowers();
+  autoPeakThr(powers);
   if (S.swpArmed || S.swpHold) {           // SWP software trigger is visual too
     renderTriggerLevel();
     renderTriggerOverlay();
   }
   if (S.limits.on) { renderLimits(); pushStatus(limitStatusBlock()); }
-  if (powers && S.freqArray) {
-    // Markers/OSD/3 dB are drawn only on the swept path; the measurement views own their
-    // own overlays (see render/registry.ts). The amplitude/channel measurements are also
-    // overlays on the swept trace, so they stay here.
-    renderMarkersOnCanvas(powers);
-    renderOSD(powers);
-    render3dB(powers);
-    if (c.measOn && c.measTabSel === 'amp') renderAmp(powers);
-    if (c.measOn && c.measTabSel === 'chan') renderChannel(powers);
-  }
-  renderCursorReadout();
-  drawMarqueeOverlay();
   if (waterfallOn.get()) {
-    ['marker-table', 'peak-table', 'harmonic-table', 'pnm-table'].forEach((id) => {
+    ['marker-table', 'peak-table', 'harmonic-table', 'pnm-table', 'chan-table'].forEach((id) => {
       const el = document.getElementById(id);
       if (el) el.style.display = 'none';
     });
   } else {
-    autoPeakThr(powers);
     if (peakListOn() && c.viewMode === 'std') {
       const mt = document.getElementById('marker-table');
       if (mt) mt.style.display = 'none';
+      const ct = document.getElementById('chan-table');
+      if (ct) ct.style.display = 'none';
       updatePeakTable(powers);
       if (powers) renderPeakMarks(powers);
     } else if (c.measOn && c.measTabSel === 'chan') {
@@ -665,6 +706,8 @@ export function renderAll() {
       if (mt) mt.style.display = 'none';
       const pt = document.getElementById('peak-table');
       if (pt) pt.style.display = 'none';
+      const ct = document.getElementById('chan-table');
+      if (ct) ct.style.display = '';
       updateChanTable();
     } else {
       const mt = document.getElementById('marker-table');
@@ -674,6 +717,19 @@ export function renderAll() {
       updateMarkerTable(powers);
     }
   }
+  if (S.freqArray) {
+    if (powers) {
+      if (c.measOn && c.measTabSel === 'amp') renderAmp(powers);
+      if (c.measOn && c.measTabSel === 'chan') renderChannel(powers);
+    }
+    if (!spectrumOverlay()) {
+      renderMarkersOnCanvas(powers);
+      renderOSD(powers);
+    }
+    if (powers) render3dB(powers);
+  }
+  renderCursorReadout();
+  drawMarqueeOverlay();
   renderStatusBlocks();
   renderWaterfallIfOn();
   renderSpectrumZoomOverview();
@@ -688,13 +744,6 @@ setInteractionRenderer(renderInteraction);
 registerViewRenderer({ mode: 'rta', render: () => renderRtaView() });
 
 
-/**
- * Y-axis tick labels (right of the graticule), in the display domain.
- *
- * The trace is displaced by the external offset in getY(); the axis labels convert the unit
- * only (fmtAxisLevel), so the number on a graticule line equals the readout of the point
- * drawn on it - the offset is applied exactly once.
- */
 function drawYAxisLabels(p: { x: number; y: number; w: number; h: number },
                          col: { axis: string }, displayRef: number, dbPerDiv: number) {
   const labelX = p.x + p.w + 42;
@@ -706,7 +755,7 @@ function drawYAxisLabels(p: { x: number; y: number; w: number; h: number },
   const text = labels.join(',');
   if (ctx.canvas.dataset.yLabels !== text) ctx.canvas.dataset.yLabels = text;
   // Diagnostic/e2e hook: which display domain the axis is in. It decides what the level-axis
-  // gesture means (the device reference in dBm, the level offset in the relative display), and
+  // gesture means (device Ref or the local relative top), and
   // canvas text cannot tell the two apart from outside.
   const unit = displayUnit.get();
   if (ctx.canvas.dataset.levelUnit !== unit) ctx.canvas.dataset.levelUnit = unit;
@@ -730,8 +779,8 @@ function renderTriggerOverlay() {
   });
 }
 
-// Trigger threshold line (RTA only): shows where a level trigger will fire.
 function renderTriggerLevel() {
+  if (displayUnit.get() === 'dB') return;
   if (trigSource.get() !== 'level' && !S.swpArmed && !S.swpHold) return;
   const p = plotRect();
   const raw = getY(trigLevel.get());
@@ -753,7 +802,7 @@ function renderTriggerLevel() {
   ctx.font = 'bold 10px monospace';
   ctx.textAlign = 'left';
   ctx.textBaseline = 'bottom';
-  ctx.fillText(`${offscreen ? (offscreen < 0 ? '\u25b2 ' : '\u25bc ') : ''}TRG ${trigLevel.get().toFixed(1)} dBm`,
+  ctx.fillText(`${offscreen ? (offscreen < 0 ? '\u25b2 ' : '\u25bc ') : ''}TRG ${fmtLevel(trigLevel.get(), 1)}`,
     p.x + 4, offscreen < 0 ? y + 11 : y - 2);
   ctx.restore();
 }
@@ -873,38 +922,9 @@ function renderRta() {
   ctx.restore();
   if (densityVisible && density!.population !== undefined) {
     ctx.canvas.dataset.densitySpectra = String(density!.spectra);
-    drawDensityLegend(p);
   }
   drawFreqRow(lo, hi, col, p);
   if (!spectrumOverlay()) renderRtaOverlays(ctx);
-  // Markers on the active RTA trace (length-guarded)
-  const actDisp = getDisplayPowers();
-  if (actDisp && actDisp.length >= 2) {
-    renderMarkersOnCanvas(actDisp);
-    renderOSD(actDisp);
-  }
-}
-
-function drawDensityLegend(p: { x: number; y: number; w: number; h: number }) {
-  const width = Math.min(200, p.w * 0.4), x = p.x + p.w - width - 12, y = p.y + 8;
-  const colours = densityLut(isLightTheme()), contrast = rtaDensContrast.get(), col = canvasColors();
-  const gradient = ctx.createLinearGradient(x, 0, x + width, 0);
-  for (let i = 0; i <= 16; i++) {
-    const colour = colours[Math.round(255 * Math.pow(i / 16, contrast))];
-    gradient.addColorStop(i / 16, `rgb(${colour & 255},${colour >>> 8 & 255},${colour >>> 16 & 255})`);
-  }
-  ctx.save();
-  ctx.fillStyle = col.labelBg; ctx.fillRect(x - 6, y - 4, width + 12, 43);
-  ctx.font = '10px sans-serif'; ctx.fillStyle = col.text;
-  ctx.textAlign = 'left'; ctx.fillText(t('density_probability'), x, y + 7);
-  ctx.fillStyle = gradient; ctx.fillRect(x, y + 13, width, 6);
-  ctx.fillStyle = col.text;
-  for (const [probability, label] of [[0.0001, '0.01%'], [0.01, '1%'], [0.1, '10%'], [1, '100%']] as const) {
-    const fraction = probabilityColour(probability, 1) / 255;
-    ctx.textAlign = probability === 1 ? 'right' : probability === 0.0001 ? 'left' : 'center';
-    ctx.fillText(label, x + fraction * width, y + 31);
-  }
-  ctx.restore();
 }
 
 function renderRtaOverlays(ctx: CanvasRenderingContext2D): void {
@@ -961,15 +981,25 @@ document.addEventListener('visibilitychange', () => {
   }
 });
 
-function renderInteraction(waterfall = true): boolean {
+function renderInteraction(interactionOnly = true): boolean {
   const overlay = spectrumOverlay();
   if (!overlay) return false;
   overlay.clearRect(0, 0, W, H);
-  if (!S.rtaMode) return false;
-  renderRtaOverlays(overlay);
+  if (S.rtaMode) renderRtaOverlays(overlay);
+  if (S.viewMode !== 'harm' && S.viewMode !== 'pnm' && S.freqArray && (!S.rtaMode || S.rtaData)) {
+    const p = getDisplayPowers();
+    renderMarkersOnCanvas(p, overlay);
+    renderOSD(p, overlay);
+    if (interactionOnly && !waterfallOn.get() && !peakListVisible.get() && !(S.measOn && S.measTabSel === 'chan')) {
+      updateMarkerTable(p);
+    }
+  }
   renderCursorReadout(overlay);
   drawMarqueeOverlay(overlay);
-  if (waterfall && waterfallOn.get()) renderWaterfallOverlay();
+  if (interactionOnly) {
+    renderSpectrumZoomOverview(true);
+    if (waterfallOn.get()) renderWaterfallOverlay();
+  }
   return true;
 }
 
@@ -1116,7 +1146,9 @@ function drawRtaDensityLayer(
     else rasterDensity(grid, freq, lo, hi, cols, rtaDensRaster, rtaDensBounds);
     if (probability) {
       const scale = MAX_DENSITY / grid.population!;
-      for (let i = 0; i < rtaDensRaster.length; i++) rtaDensRaster[i] *= scale;
+      const startIdx = Math.min(rtaDensBounds.firstBin, rtaDensBounds.endBin) * cols;
+      const endIdx = Math.min(rtaDensRaster.length, rtaDensBounds.endBin * cols);
+      for (let i = startIdx; i < endIdx; i++) rtaDensRaster[i] *= scale;
     }
     if (softFootprint) {
       let reset = geometryChanged || !rtaDensRelease.values.length
@@ -1134,11 +1166,14 @@ function drawRtaDensityLayer(
       }
       rtaDensRelease.apply(rtaDensRaster, grid.lastMs, rtaHalflife.get(), reset,
         Math.min(rtaDensBounds.firstBin, rtaDensBounds.endBin) * cols, rtaDensBounds.endBin * cols);
-      // The release floor retains old rows even when the current projection moves away.
-      rtaDensReleaseBounds.firstBin = reset ? rtaDensBounds.firstBin
-        : Math.min(rtaDensReleaseBounds.firstBin, rtaDensBounds.firstBin);
-      rtaDensReleaseBounds.endBin = reset ? rtaDensBounds.endBin
-        : Math.max(rtaDensReleaseBounds.endBin, rtaDensBounds.endBin);
+      const occupied = rtaDensRelease.occupiedRange();
+      if (occupied.end > occupied.first) {
+        rtaDensReleaseBounds.firstBin = Math.floor(occupied.first / cols);
+        rtaDensReleaseBounds.endBin = Math.ceil(occupied.end / cols);
+      } else {
+        rtaDensReleaseBounds.firstBin = rows;
+        rtaDensReleaseBounds.endBin = 0;
+      }
       lastDensFirst = first; lastDensEnd = end;
     } else clearRtaDensityRelease();
   }
@@ -1149,15 +1184,16 @@ function drawRtaDensityLayer(
     ? Math.max(top, Math.min(rows, Math.ceil(paintCentre + (bounds.endBin - 1) * paintPitch + width / 2))) : top;
   const height = bottom - top;
   rtaDensTexture ??= new DensityTexture();
+  if (rasterChanged && height === 0) rtaDensTexture.markDirty();
   const gpu = height > 0 && rtaDensTexture.draw({
     raster: softFootprint ? rtaDensRelease.values : rtaDensRaster,
     columns: cols, bins: softFootprint ? rows : grid.bins, rows, top, height,
     centre: paintCentre, pitch: paintPitch, width, soft: softFootprint, probability,
     palette: rtaDensPalette!, bounds, changed: rasterChanged,
   });
-  const renderer = gpu ? 'webgl2' : 'canvas2d';
+  const renderer = gpu || (height === 0 && lastDensGpu) ? 'webgl2' : 'canvas2d';
   if (ctx.canvas.dataset.densityRenderer !== renderer) ctx.canvas.dataset.densityRenderer = renderer;
-  if (!gpu && (lastDensGpu || rasterChanged || themeChanged || lastDensContrast !== contrast
+  if (!gpu && !(height === 0 && lastDensGpu) && (lastDensGpu || rasterChanged || themeChanged || lastDensContrast !== contrast
       || lastDensWidth !== width || lastDensCentre !== centre || lastDensPitch !== pitch)) {
     if (!rtaDensLayer) {
       rtaDensLayer = document.createElement('canvas');
@@ -1195,7 +1231,7 @@ function drawRtaDensityLayer(
     lastDensPlotWidth = p.w; lastDensPlotHeight = p.h; lastDensPixelRatio = pixelRatio;
     lastDensCols = cols; lastDensRows = rows;
   }
-  lastDensGpu = gpu;
+  lastDensGpu = height > 0 ? gpu : lastDensGpu;
   if (gpu) {
     if (rtaDensLayer) { rtaDensLayer.width = rtaDensLayer.height = 0; }
     rtaDensLayer = null; rtaDensCtx = null; rtaDensImage = null;

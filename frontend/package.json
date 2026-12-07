@@ -1,6 +1,6 @@
 {
   "name": "web-sa",
-  "version": "1.12.34",
+  "version": "1.12.35",
   "private": true,
   "license": "Apache-2.0",
   "type": "module",

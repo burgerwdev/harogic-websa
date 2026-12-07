@@ -8,7 +8,7 @@
  * only a successful final placement may move it.
  */
 import { t } from '../core/i18n';
-import { releaseDisplayRef, displayRefDiverges, hardwareRefForDisplay, getDisplayRef, rawToDisplayRef, setDisplayRef } from './displayRef';
+import { releaseDisplayRef, displayRefDiverges, getAbsoluteDisplayRef, hardwareRefForDisplay, getDisplayRef, rawToDisplayRef, setDisplayRef } from './displayRef';
 import { onCommandSent, send } from '../core/wsSend';
 import * as S from '../core/store';
 import { currentGraphMode } from './graphMode';
@@ -194,7 +194,7 @@ export function autoScaleRequest(): void {
 		cmd: 'AUTO_SCALE', range_db: S.totalDivs * S.dbPerDiv,
 		request_id: pendingAutoRequestId,
 		// Keep the existing wire bounds even when the local viewport extends beyond them.
-		current_ref: hardwareRefForDisplay(getDisplayRef()),
+		current_ref: hardwareRefForDisplay(getAbsoluteDisplayRef()),
 	});
 	busyUntil = performance.now() + BUSY_FALLBACK_MS;
 	setBusy(true);
@@ -253,7 +253,7 @@ export function maybeRequestSdrFit(): void {
 	pendingAutoRequestId = `ref-auto-${++autoRequestSerial}`;
 	send({
 		cmd: 'AUTO_SCALE', range_db: S.totalDivs * S.dbPerDiv,
-		current_ref: hardwareRefForDisplay(getDisplayRef()),
+		current_ref: hardwareRefForDisplay(getAbsoluteDisplayRef()),
 		display_only: true,
 		request_id: pendingAutoRequestId,
 	});

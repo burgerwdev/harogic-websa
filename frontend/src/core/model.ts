@@ -13,17 +13,27 @@ export interface TraceState {
   mode: string;
   prevMode?: string;   // mode before Freeze (View) toggle, to restore on unfreeze
   raw: Float32Array | null;
+  swpBandwidth?: { rbw: number; vbw: number };
   powers: Float32Array | null;
   avgSum: Float32Array | null;
+  avgBinCounts?: Uint32Array | null;
   avgCount: number;
   reference: Float32Array | null;
+  referenceRaw?: Float32Array | null;
+  absorbedBins?: Uint8Array;
   isNormalized: boolean;
   _settling?: boolean;
+  _normRefUserLocked?: boolean;
   _lastAbsorb?: number;
+  _settleStart?: number;
   _noiseFloorT?: number;
   _floorAt?: number;
+  _normBuf?: Float32Array | null;
   avgTarget: number;      // SWP average depth (0 = continuous)
   avgTargetRta: number;   // RTA average depth (mode-private, 0 = continuous)
+  avgDomain?: 'log' | 'power'; // log (video dB mean) or linear power (RMS mW)
+  rev?: number;           // monotonic mutation counter for display smoothing cache
+  _smoothCache?: { src: Float32Array; rev: number; mode: string; w: number; out: Float32Array } | null;
   done: boolean;       // finite average completed
 }
 
@@ -33,6 +43,7 @@ export interface MarkerState {
   mode: string; // OFF | NORMAL | DELTA
   idx: number;
   refId: number;
+  traceId?: number | null; // null/undefined = active trace; 1..4 = specific trace T1..T4
   freq: number | null;
   tracking: boolean;
 }

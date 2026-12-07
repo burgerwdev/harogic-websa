@@ -164,7 +164,8 @@ pub struct SdkFailure {
 }
 
 /// Vendor warnings (htra_api.h): the handle stays usable; IF overflow may include a frame.
-pub const WARN_STATUS: [i32; 9] = [-10, -11, -12, -14, -15, -16, -17, -18, -19];
+/// The SDK classifies -11 as APIRETVAL_ERROR_BusDownLoad.
+pub const WARN_STATUS: [i32; 8] = [-10, -12, -14, -15, -16, -17, -18, -19];
 /// Vendor bus errors: the handle is stale; never pass it to Device_Close.
 pub const LINK_LOST_STATUS: [i32; 2] = [-8, -9];
 
@@ -690,6 +691,7 @@ struct Device {
     /// Bus errors (-8/-9) invalidate the handle; never pass it to the vendor again,
     /// including for close.
     abandoned: bool,
+    download_failed: bool,
 }
 
 unsafe impl Send for Device {}
@@ -753,10 +755,13 @@ impl Device {
         let path = CString::new(path).map_err(|_| "invalid SDK shim path")?;
         let library = unsafe { dlopen(path.as_ptr(), SDK_DLOPEN_FLAGS) };
         if library.is_null() {
-            return Err(format!(
-                "SDK shim: {}",
-                unsafe { CStr::from_ptr(dlerror()) }.to_string_lossy()
-            ));
+            let err = unsafe { dlerror() };
+            let detail = if err.is_null() {
+                "unknown dlopen error".to_owned()
+            } else {
+                unsafe { CStr::from_ptr(err) }.to_string_lossy().into_owned()
+            };
+            return Err(format!("SDK shim: {detail}"));
         }
         let result = (|| {
             unsafe { register_sdk_session(library)?; }
@@ -801,6 +806,7 @@ impl Device {
                 close,
                 gnss,
                 abandoned: false,
+                download_failed: false,
                 geometry,
             })
         })();
@@ -848,7 +854,9 @@ impl Device {
             )
         };
         if status != 0 && status != -12 {
-            if !WARN_STATUS.contains(&status) {
+            if status == -11 {
+                self.download_failed = true;
+            } else if !WARN_STATUS.contains(&status) {
                 unsafe { let _ = invalidate_sdk_session(self.library, self.handle, LINK_LOST_STATUS.contains(&status)); }
             }
             if LINK_LOST_STATUS.contains(&status) {
@@ -877,10 +885,11 @@ impl Device {
                 message: format!("SDK SWP next status={status} invalid trace"),
             });
         }
+        self.download_failed = false;
         Ok(SwpFrame {
             freq,
             power,
-            refclk_ppm,
+            refclk_ppm: if refclk_ppm.is_finite() { refclk_ppm } else { 0.0 },
             warning: status,
         })
     }
@@ -925,6 +934,9 @@ impl Device {
 
 impl Drop for Device {
     fn drop(&mut self) {
+        if self.download_failed && !self.abandoned {
+            unsafe { let _ = invalidate_sdk_session(self.library, self.handle, false); }
+        }
         if let Err(error) = unsafe {
             release_sdk_mode(self.library, self.handle, self.close, self.abandoned)
         } {
@@ -943,8 +955,8 @@ enum OwnerCommand {
 pub struct HardwareSwp {
     pub geometry: SwpGeometry,
     pub device_info: Option<DeviceInfo>,
-    /// Single-flight requests: the caller is serialized behind the service lock.
-    tx: SyncSender<OwnerCommand>,
+    /// Dropping the sender wakes an idle owner before the join.
+    tx: Option<SyncSender<OwnerCommand>>,
     stop: Arc<AtomicBool>,
     owner: Option<JoinHandle<()>>,
 }
@@ -1010,7 +1022,7 @@ impl HardwareSwp {
         Ok(Self {
             geometry,
             device_info,
-            tx,
+            tx: Some(tx),
             stop,
             owner: Some(owner),
         })
@@ -1021,7 +1033,8 @@ impl HardwareSwp {
         make: impl FnOnce(SyncSender<T>) -> OwnerCommand,
         timeout: Duration,
     ) -> Option<T> {
-        call_owner(&self.tx, &self.stop, make, timeout).ok()
+        let tx = self.tx.as_ref()?;
+        call_owner(tx, &self.stop, make, timeout).ok()
     }
 
     /// In-place profile change on the open handle (Python configure_swp).
@@ -1067,6 +1080,7 @@ impl HardwareSwp {
 impl Drop for HardwareSwp {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
+        self.tx.take();
         if let Some(owner) = self.owner.take() {
             finish_owner(owner, OWNER_STOP_TIMEOUT);
         }
@@ -1088,7 +1102,7 @@ mod tests {
         HardwareSwp {
             geometry: geometry_of(&SwpActual { start_hz: 1.0, stop_hz: 2.0, points: 2, rbw_hz: 1.0, ..SwpActual::default() }).unwrap(),
             device_info: None,
-            tx,
+            tx: Some(tx),
             stop,
             owner,
         }

@@ -8,24 +8,29 @@ import { percentileApprox } from '../dsp/stats';
 import { centerHz, spanHz } from '../ui/freqState';
 import { rbwMode, currentRBW, currentPoints } from '../ui/swpState';
 import { refLevel } from '../ui/refState';
+import { displayUnit } from '../ui/displayState';
+import { sdrCenterHz, sdrDecimate } from '../ui/sdrState';
 
 export function peakListOn(): boolean { return peakListVisible.get(); }
 
+let lastPeakTableHtml = '';
+
 export function togglePeakList() {
-  peakListVisible.set(!peakListVisible.get());
+  const next = !peakListVisible.get();
+  peakListVisible.set(next);
+  if (!next) { S.setPeakMarks(null); lastPeakTableHtml = ''; }
   const btn = document.getElementById('btn-peaklist');
-  if (btn) btn.textContent = peakListVisible.get() ? t('on') : t('off');
-  if (peakListVisible.get()) requestRender();
+  if (btn) btn.textContent = next ? t('on') : t('off');
   requestRender();
 }
 
-export function findPeaks(powers: Float32Array, maxN: number): { idx: number; amp: number; f: number }[] {
-  const thr = peakThr.get();
-  const fa = S.freqArray;
+export function findPeaks(powers: Float32Array, maxN = peakCount(), fa = S.freqArray,
+    thr = peakThresholdForTrace(powers, S.activeTraceIdx)): { idx: number; amp: number; f: number }[] {
   const peaks: { idx: number; amp: number; f: number }[] = [];
   for (let i = 1; i < powers.length - 1; i++) {
-    const v = powers[i];
-    if (v > thr && v >= powers[i - 1] && v > powers[i + 1]) {
+    const v = powers[i], l = powers[i - 1], r = powers[i + 1];
+    if (!isFinite(v) || !isFinite(l) || !isFinite(r)) continue;
+    if (v > thr && v >= l && v > r) {
       peaks.push({ idx: i, amp: v, f: fa ? fa[i] : i });
     }
   }
@@ -61,9 +66,21 @@ function thrInput(): HTMLInputElement | null {
   return document.getElementById('input-peakthr') as HTMLInputElement | null;
 }
 
+export function syncPeakThresholdEditor(force = false) {
+  const el = thrInput();
+  if (!el) return;
+  const unit = displayUnit.get();
+  if (!force && el.dataset.unit === unit) return;
+  el.dataset.unit = unit;
+  el.value = String(peakThresholdSettings(unit).value.get());
+  el.max = unit === 'dB' ? '200' : '0';
+  const label = document.getElementById('peak-threshold-unit');
+  if (label) label.textContent = unit;
+}
+
 /** The slot owns the value; the input element is only its projection. */
 function setPeakThr(value: number): void {
-  peakThr.set(value);
+  peakThresholdSettings().value.set(value);
   const el = thrInput();
   if (el && document.activeElement !== el) el.value = String(Math.round(value));
 }
@@ -73,6 +90,8 @@ function geometryKey(): string {
   return [
     centerHz.get(), spanHz.get(), currentRBW.get(), rbwMode.get(), refLevel.get(),
     S.dbPerDiv, S.totalDivs, currentPoints.get(),
+    S.activeTraceIdx, displayUnit.get(), S.rtaMode, S.sdrMode,
+    S.sdrMode ? sdrCenterHz.get() : 0, S.sdrMode ? sdrDecimate.get() : 0,
   ].join('|');
 }
 
@@ -84,7 +103,7 @@ function robustPeak(powers: Float32Array): number {
 function commitAutoThr(robust: number): boolean {
   if (!isFinite(robust) || robust <= -200) return false;
   const thr = Math.round(robust - 50);
-  if (Math.abs(thr - peakThr.get()) < AUTO_HYSTERESIS_DB) return false;
+  if (Math.abs(thr - peakThresholdSettings().value.get()) < AUTO_HYSTERESIS_DB) return false;
   setPeakThr(thr);
   return true;
 }
@@ -97,9 +116,9 @@ function commitAutoThr(robust: number): boolean {
  * owns the threshold until Auto is pressed again.
  */
 export function autoPeakThr(powers: Float32Array | null) {
-  if (peakThrUserSet.get()) return;
+  if (peakThresholdSettings().manual.get()) return;
   if (!powers) return;
-  if (!S.markers.some(m => m.enabled)) return;
+  if (!peakListVisible.get() && !S.markers.some(m => m.enabled)) return;
   const key = geometryKey();
   if (key !== fittedKey) {
     fittedKey = key;
@@ -117,14 +136,16 @@ export function autoPeakThr(powers: Float32Array | null) {
 export function peakThrManual() {
   const el = thrInput();
   const v = el ? parseFloat(el.value) : NaN;
-  if (isFinite(v)) peakThr.set(v);
-  peakThrUserSet.set(true);
+  if (!Number.isFinite(v)) return;
+  const settings = peakThresholdSettings();
+  settings.value.set(v);
+  settings.manual.set(true);
   requestRender();
 }
 
 /** The user pressed Auto: fit once, now, from the trace they are looking at. */
 export function peakThrAuto() {
-  peakThrUserSet.set(false);
+  peakThresholdSettings().manual.set(false);
   fittedKey = '';
   samples = [];
   const dp = getDisplayPowers();
@@ -134,26 +155,32 @@ export function peakThrAuto() {
 
 /** Factory defaults: back to the automatic value (used by Preset). */
 export function resetPeakThr() {
-  peakThrUserSet.set(false);
+  for (const unit of ['dB', 'dBm'] as const) {
+    const settings = peakThresholdSettings(unit);
+    settings.manual.reset();
+    settings.value.reset();
+  }
   fittedKey = '';
   samples = [];
-  setPeakThr(-80);
+  syncPeakThresholdEditor(true);
   const count = document.getElementById('input-peakcnt') as HTMLInputElement | null;
   if (count) count.value = '20';
 }
 
-function peakCount(): number {
+function peakCount(syncInput = false): number {
   const input = document.getElementById('input-peakcnt') as HTMLInputElement | null;
-  const raw = Number(input?.value);
+  const text = input?.value?.trim() ?? '';
+  if (!text) return 20;
+  const raw = Number(text);
   const count = Number.isFinite(raw) ? Math.max(1, Math.min(20, Math.trunc(raw))) : 20;
-  if (input) input.value = String(count);
+  if (input && (syncInput || document.activeElement !== input)) input.value = String(count);
   return count;
 }
 
 export function initPeakCountUi(): void {
   const input = document.getElementById('input-peakcnt');
   const repaint = () => {
-    peakCount();
+    peakCount(true);
     updatePeakTable(getDisplayPowers());
     requestRender();
   };
@@ -165,7 +192,7 @@ export function updatePeakTable(powers: Float32Array | null) {
   const tb = document.getElementById('peak-table');
   const tb2 = document.getElementById('peak-tbody');
   if (!tb || !tb2) return;
-  if (!peakListVisible.get()) { tb.style.display = 'none'; return; }
+  if (!peakListVisible.get()) { tb.style.display = 'none'; lastPeakTableHtml = ''; return; }
   const maxN = peakCount();
   const peaks = powers && S.freqArray ? findPeaks(powers, maxN) : [];
   S.setPeakMarks(peaks.map((pk, i) => Object.assign({}, pk, { n: i + 1 })));
@@ -190,7 +217,10 @@ export function updatePeakTable(powers: Float32Array | null) {
     }
     html += '<tr>' + cells + '</tr>';
   }
-  tb2.innerHTML = html;
+  if (html !== lastPeakTableHtml) {
+    lastPeakTableHtml = html;
+    tb2.innerHTML = html;
+  }
 }
 
 export function renderPeakMarks(powers: Float32Array) {
@@ -226,6 +256,6 @@ export function renderPeakMarks(powers: Float32Array) {
 import { ctx as ctx2, W as _W, H as _H, MARGIN as _M } from '../core/store';
 import { plotRect as plotRectLocal } from './plot';
 import { canvasColors as getColors } from '../core/theme';
-import { getDisplayPowers } from '../dsp/peaks';
+import { getDisplayPowers, peakThresholdForTrace } from '../dsp/peaks';
 import { requestRender } from './redraw';
-import { peakListVisible, peakThr, peakThrUserSet } from '../ui/measurePrefs';
+import { peakListVisible, peakThresholdSettings } from '../ui/measurePrefs';

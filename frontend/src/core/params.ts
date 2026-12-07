@@ -129,9 +129,10 @@ export class Param<T> {
 		return this.#confirmed ?? this.#opts.fallback;
 	}
 
-	/** Record user intent. A repeated identical value keeps the original timestamp. */
+	/** Record user intent. A repeated identical value keeps the original timestamp while active. */
 	set(v: T): void {
-		if (this.#desired !== null && this.eq(v, this.#desired)) return;
+		if (this.#desired !== null && this.eq(v, this.#desired)
+			&& (this.#opts.authoritative || this.pending())) return;
 		this.#desired = v;
 		this.#desiredAt = Date.now();
 		this.#epoch++;

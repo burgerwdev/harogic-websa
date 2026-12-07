@@ -1,7 +1,8 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import * as S from '../core/store';
 import { resetAll } from '../core/params';
 import { renderAll } from '../render/spectrum';
+import { batchRender, requestRender } from '../render/redraw';
 import { plotRect } from '../render/plot';
 import { axisDragMove, axisDragStart, resetAxisPreview } from '../ui/axisDrag';
 import { graphMode } from '../ui/graphMode';
@@ -17,6 +18,48 @@ afterEach(() => {
 });
 
 describe('spectrum selection drawing during a frequency-axis preview', () => {
+  it('paints and clears the overview highlight during a drag, once per change', () => {
+    resetAll();
+    graphMode.confirm('std');
+    S.setRtaMode(false);
+    S.setSdrMode(false);
+    S.setViewMode('std');
+    S.setFreqArray(Float64Array.of(100, 200, 300));
+    S.traces[0].powers = Float32Array.of(-70, -40, -70);
+    __testSeedCapture({ lo: 100, hi: 300 });
+    zoomEnabled.set(true);
+    const overlay = document.createElement('canvas'), overview = document.createElement('canvas');
+    overlay.id = 'spectrum-overlay';
+    overview.id = 'zoom-overview';
+    const clear = vi.fn(), stroke = vi.fn();
+    Object.defineProperties(overview, { clientWidth: { value: 200 }, clientHeight: { value: 35 } });
+    Object.defineProperty(overlay, 'getContext', { value: () => S.ctx });
+    const overviewContext = Object.create(S.ctx, {
+      clearRect: { value: clear }, strokeRect: { value: stroke },
+    });
+    Object.defineProperty(overview, 'getContext', { value: () => overviewContext });
+    document.body.append(overlay, overview);
+    try {
+      const rect = plotRect();
+      const x0 = rect.x + rect.w / 4;
+      expect(updateMarqueePreview(x0, x0 + rect.w / 2)).toBe(true);
+      batchRender(requestRender, true);
+      expect(stroke).toHaveBeenCalledOnce();
+      clear.mockClear();
+      renderAll();
+      expect(clear).toHaveBeenCalledOnce();
+      clear.mockClear(); stroke.mockClear();
+      expect(updateMarqueePreview(x0, rect.x + rect.w + 1)).toBe(true);
+      batchRender(requestRender, true);
+      expect(clear).toHaveBeenCalledOnce();
+      expect(stroke).not.toHaveBeenCalled();
+    } finally {
+      overview.remove();
+      overlay.remove();
+      S.traces[0].powers = null;
+    }
+  });
+
   it.each([false, true])('keeps the rectangle under the pointer with existing zoom %s', zoom => {
     resetAll();
     graphMode.confirm('std');

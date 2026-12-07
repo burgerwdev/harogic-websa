@@ -75,7 +75,7 @@ export function updateMarqueePreview(x0: number, x1: number): boolean {
 	const changed = marqueePreview === null
 		|| Math.abs(marqueePreview.lo - next.lo) > 1
 		|| Math.abs(marqueePreview.hi - next.hi) > 1;
-	marqueePreview = next;
+	if (changed) marqueePreview = next;
 	return changed;
 }
 

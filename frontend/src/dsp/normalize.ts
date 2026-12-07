@@ -1,10 +1,9 @@
 // Normalization: reference build / direct-pass calibration / display-layer transform
 import * as S from '../core/store';
 import { normRefWinUser } from '../ui/measurePrefs';
-import { refLevel } from '../ui/refState';
 import { currentRBW } from '../ui/swpState';
-import { rawToDisplayRef, setDisplayRef } from '../ui/displayRef';
-import { resetTraceAccum } from './traces';
+import { setRelativeDisplayRef } from '../ui/displayRef';
+import { clearTraceNormalization, resetTraceAccum, restoreAbsoluteTraceScale } from './traces';
 import { updateInfoBar } from '../render/infobar';
 import { requestRender } from '../render/redraw';
 
@@ -44,16 +43,8 @@ function classifySource(powers: Float32Array) {
   return { isSrc, noiseFloor, thresh, srcRatio: n ? srcCount / n : 0 };
 }
 
-export function buildReferenceTable(powers: Float32Array): Float32Array {
+function interpolateSources(powers: Float32Array, isSrc: Uint8Array): Float32Array {
   const n = powers.length;
-  const { isSrc, srcRatio } = classifySource(powers);
-  // No source points (noise source/weak signal): reference = smoothed noise floor (local mean),
-  // not a single-frame raw snapshot — otherwise the normalized difference jumps with
-  // per-frame noise and the baseline fails to converge at 0
-  if (srcRatio < 0.05) {
-    const win = Math.max(3, Math.min(9, normRefWindow()));
-    return smoothRefWindow(powers, win);
-  }
   const ref = new Float32Array(n);
   const K = 8;
   for (let i = 0; i < n; i++) {
@@ -88,42 +79,81 @@ function cleanReference(ref: Float32Array, win = 5): Float32Array {
   }
   return out;
 }
-/** Rebuild calibration only from the existing absolute reference, never relative display data. */
+
+export function buildReferenceTable(powers: Float32Array): Float32Array {
+  const { isSrc, srcRatio } = classifySource(powers);
+  const base = srcRatio < 0.05 ? powers : interpolateSources(powers, isSrc);
+  return cleanReference(smoothRefWindow(base, Math.max(3, Math.min(9, normRefWindow()))));
+}
+
+function applyReference(trace: S.TraceState, reference: Float32Array | null): void {
+  const previous = trace.reference;
+  trace.reference = reference;
+  const { powers, avgSum, avgBinCounts } = trace;
+  if (trace.mode !== 'VIEW' || !powers) {
+    resetTraceAccum(trace);
+    return;
+  }
+  // The frozen aggregate and its sums must use the same reference when averaging resumes.
+  for (let i = 0; i < powers.length; i++) {
+    const shift = (previous?.[i] ?? 0) - (reference?.[i] ?? 0);
+    powers[i] += shift;
+    if (avgSum && avgSum !== powers && avgBinCounts?.[i]) {
+      if (trace.avgDomain === 'power') avgSum[i] *= 10 ** (shift / 10);
+      else avgSum[i] += shift * avgBinCounts[i];
+    }
+  }
+  trace.rev = (trace.rev ?? 0) + 1;
+}
+
 export function setNormalizeReferenceWindow(value: number): void {
   normRefWinUser.set(value);
   const trace = S.traces[S.activeTraceIdx];
   if (trace.isNormalized && trace.reference) {
-    trace.reference = smoothRefWindow(cleanReference(buildReferenceTable(trace.reference)), normRefWindow());
-    resetTraceAccum(trace);
+    const previous = trace.reference;
+    trace.referenceRaw ??= previous;
+    const reference = buildReferenceTable(trace.referenceRaw);
+    if (trace.absorbedBins) {
+      for (let i = 0; i < reference.length; i++) {
+        if (trace.absorbedBins[i]) reference[i] = previous[i];
+      }
+    }
+    applyReference(trace, reference);
   }
   requestRender();
 }
 
 
 export function normalizeActiveTrace() {
+  if (S.rtaMode) return;
   const t = S.traces[S.activeTraceIdx];
-  if (!t.powers) return;
+  if (!t) return;
   if (t.reference && t.isNormalized) { resetActiveTraceNormalize(); return; }
-  t.reference = cleanReference(buildReferenceTable(t.powers));
+  if (t.mode === 'OFF' || !t.powers) return;
+  t.referenceRaw = new Float32Array(t.powers);
+  applyReference(t, buildReferenceTable(t.referenceRaw));
+  t.absorbedBins = undefined;
   t.isNormalized = true;
+  const now = performance.now();
   t._settling = true;
-  t._lastAbsorb = performance.now();
-  resetTraceAccum(t);
+  t._normRefUserLocked = false;
+  t._lastAbsorb = now;
+  t._settleStart = now;
+  t._noiseFloorT = undefined;
+  t._floorAt = undefined;
   displayUnit.set('dB');
-  setDisplayRef('normalize', 0.0);
+  setRelativeDisplayRef(0);
   updateNormalizeStatusUI();
   updateInfoBar();
   requestRender();
 }
 
 export function resetActiveTraceNormalize() {
+  if (S.rtaMode) return;
   const t = S.traces[S.activeTraceIdx];
-  t.reference = null; t.isNormalized = false;
-  resetTraceAccum(t);
-  if (!S.traces.some(x => x.isNormalized && x.reference)) {
-    displayUnit.set('dBm');
-    setDisplayRef('normalize', rawToDisplayRef(refLevel.get()));
-  }
+  applyReference(t, null);
+  clearTraceNormalization(t);
+  restoreAbsoluteTraceScale();
   updateNormalizeStatusUI();
   updateInfoBar();
   requestRender();

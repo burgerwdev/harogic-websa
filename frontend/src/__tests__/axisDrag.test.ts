@@ -19,7 +19,7 @@ import { setWS } from '../core/wsSend';
 import { graphMode, resetGraphMode } from '../ui/graphMode';
 import { resetFrequencyEditors } from '../ui/panels/frequency';
 import { confirmRefLevel, effectiveRefLevel, refLevel } from '../ui/refState';
-import { getDisplayRef, noteDisplayRefReport, setDisplayRef } from '../ui/displayRef';
+import { getAbsoluteDisplayRef, getDisplayRef, noteDisplayRefReport, setDisplayRef } from '../ui/displayRef';
 import { displayOffset, displayUnit } from '../ui/displayState';
 import { commitLevelOffset, rejectManualRef } from '../ui/panels/refAmp';
 import { confirmSdrTuneReport, requestSdrTune, resetSdrTuneSession } from '../ui/sdrTuneRequest';
@@ -485,25 +485,47 @@ describe('dragging the level labels', () => {
 		expect(sent).toMatchObject([{ cmd: 'SET_REF', mode: 'manual', ref: -10 }]);
 	});
 
-	it('pans the level OFFSET in the relative (dB) display instead of the device Ref', () => {
-		// In the relative display the top of the graticule is a rendering offset pinned to 0, not a
-		// device reference: the gesture pans the value that actually moves that axis, which is the
-		// client's own offset - so it applies as the pointer moves and nothing is requested.
+	it('pans the relative top with the finger while keeping hardware Ref and external compensation', () => {
 		displayUnit.set('dB');
 		commitLevelOffset(60);
 		const reference = getDisplayRef();
-		const base = displayOffset.get();
+		const absolute = getAbsoluteDisplayRef();
 		expect(axisDragStart('y', IN_Y_BAND.x, 200, RECT)).toBe(true);
 		axisDragMove(IN_Y_BAND.x, 240);                        // 40 px of 400 = 10 dB down
-		expect(displayOffset.get()).toBeCloseTo(base - 10, 6);
-		axisDragMove(IN_Y_BAND.x, 1200);                       // offsets are not manual Ref requests
-		expect(displayOffset.get()).toBeCloseTo(base - 250, 6);
+		expect(getDisplayRef()).toBeCloseTo(reference + 10, 6);
+		axisDragMove(IN_Y_BAND.x, 1200);
+		expect(getDisplayRef()).toBeCloseTo(reference + 250, 6);
 		axisDragMove(IN_Y_BAND.x, -1000);
-		expect(displayOffset.get()).toBeCloseTo(base + 300, 6);
+		expect(getDisplayRef()).toBeCloseTo(reference - 300, 6);
 		expect(yAxisTransform()).toBeNull();                    // applied live: no preview layer
 		axisDragEnd();
 		expect(sent).toEqual([]);                               // ...and no device request at all
-		expect(getDisplayRef()).toBe(reference);
+		expect(getDisplayRef()).toBeCloseTo(reference - 300, 6);
+		expect(displayOffset.get()).toBe(60);
+		expect(getAbsoluteDisplayRef()).toBe(absolute);
+	});
+
+	it('drops an unacknowledged absolute preview when showing a normalized trace', () => {
+		axisDragStart('y', IN_Y_BAND.x, 200, RECT);
+		axisDragMove(IN_Y_BAND.x, 240);
+		axisDragEnd();
+		expect(previewLevelWindow()?.ref).toBe(-10);
+		displayUnit.set('dB');
+		expect(previewLevelWindow()).toBeNull();
+		expect(yAxisTransform()).toBeNull();
+		expect(sent).toMatchObject([{ cmd: 'SET_REF', ref: -10 }]);
+	});
+
+	it('keeps the relative level under the pointer when zooming the Y axis', () => {
+		displayUnit.set('dB');
+		commitLevelOffset(20);
+		const quarter = RECT.y + RECT.h / 4;
+		const level = getDisplayRef() - S.totalDivs * S.dbPerDiv / 4;
+		axisWheel('y', -100, IN_Y_BAND.x, quarter, RECT);
+		expect(S.dbPerDiv).toBeLessThan(10);
+		expect(getDisplayRef() - S.totalDivs * S.dbPerDiv / 4).toBeCloseTo(level);
+		expect(displayOffset.get()).toBe(20);
+		expect(sent).toEqual([]);
 	});
 
 	it('applies a dB/div zoom immediately and still needs the Ref preview', () => {

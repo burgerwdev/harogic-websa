@@ -4,11 +4,13 @@ import { resetAll } from '../core/params';
 import {
   DISPLAY_REF_TTL_MS,
   displayRefDiverges,
+  getAbsoluteDisplayRef,
   getDisplayRef,
   noteDisplayRefReport,
   pendingDisplayRef,
   reportedDisplayRef,
   setDisplayRef,
+  setRelativeDisplayRef,
   setDisplayRefTimeoutHandler,
 } from '../ui/displayRef';
 import { graphMode, resetGraphMode } from '../ui/graphMode';
@@ -33,6 +35,27 @@ afterEach(() => {
 });
 
 describe('display reference ownership', () => {
+  it('keeps absolute reference acknowledgements and rollback independent of a relative graph top', () => {
+    setDisplayRef('mode', -65);
+    setDisplayRef('user', -40);
+    displayUnit.set('dB');
+    setRelativeDisplayRef(30);
+    noteDisplayRefReport(-65);
+    expect(setDisplayRef('mode', -65)).toBe(false);
+    expect(pendingDisplayRef()).toBe(-40);
+    vi.advanceTimersByTime(DISPLAY_REF_TTL_MS);
+    expect(pendingDisplayRef()).toBeNull();
+    expect(getAbsoluteDisplayRef()).toBe(-65);
+    expect(getDisplayRef()).toBe(30);
+
+    setDisplayRef('user', -50);
+    noteDisplayRefReport(-50);
+    expect(pendingDisplayRef()).toBeNull();
+    expect(getDisplayRef()).toBe(30);
+    displayUnit.set('dBm');
+    expect(getDisplayRef()).toBe(-50);
+  });
+
   it('applies display defaults in SWP/RTA', () => {
     graphMode.confirm('std');
     expect(setDisplayRef('mode', -20)).toBe(true);

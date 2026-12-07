@@ -200,6 +200,18 @@ afterEach(() => {
 });
 
 describe('amplitude threshold validation', () => {
+  it('omits a bandwidth interrupted by missing data and retains a true sweep edge', () => {
+    document.body.innerHTML = '<input id="input-ampdbs" value="3">';
+    const axis = Float64Array.of(100e6, 101e6, 102e6, 103e6, 104e6);
+    S.setFreqArray(axis);
+    S.traces[0].powers = Float32Array.of(-40, -20, -21, NaN, -40);
+    measureAmp();
+    expect(S.ampRes?.rows).toEqual([]);
+    S.traces[0].powers = Float32Array.of(-40, -20, -21, -22, -22);
+    measureAmp();
+    expect(S.ampRes?.rows[0]).toMatchObject({ rf: 104e6, hasL: true, hasR: false });
+  });
+
   it('shows one inline error without changing results and clears it after valid input', () => {
     document.body.innerHTML = '<div><input id="input-ampdbs" value="3" aria-describedby="amp-threshold-validation">' +
       '<span id="amp-threshold-validation" role="alert" hidden></span></div>';
@@ -360,6 +372,31 @@ describe('harmonic session lifecycle', () => {
 });
 
 describe('channel power source selection', () => {
+  it('uses the fitted M1 frequency for an empty center even when M2 is active', () => {
+    chanDom('10');
+    S.setMeasTabSel('chan');
+    S.traces[0].powers = flat(-60);
+    const [m1, m2] = S.markers;
+    const originals = [{ ...m1 }, { ...m2 }];
+    const selected = S.activeMkrId;
+    try {
+      const fitted = S.freqArray![10] + 37;
+      Object.assign(m1, { enabled: true, mode: 'NORMAL', idx: 10, freq: fitted });
+      Object.assign(m2, { enabled: true, mode: 'NORMAL', idx: 50, freq: S.freqArray![50] });
+      S.setActiveMkrId(m2.id);
+      measureChannel();
+      expect(S.chanRes?.centerHz).toBeCloseTo(fitted, 5);
+      m1.enabled = false;
+      (document.getElementById('input-chan-center') as HTMLInputElement).value = '';
+      measureChannel();
+      expect(S.chanRes?.centerHz).toBe(centerHz.get());
+    } finally {
+      Object.assign(m1, originals[0]);
+      Object.assign(m2, originals[1]);
+      S.setActiveMkrId(selected);
+    }
+  });
+
   it('sums the active trace: 100 bins at -60 dBm give -40 dBm in a 10 MHz channel', () => {
     chanDom('10');
     S.setMeasTabSel('chan');

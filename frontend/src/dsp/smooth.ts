@@ -52,21 +52,24 @@ export function sgSmooth(src: Float32Array, w: number, adaptive: boolean): Float
   const half = (w - 1) >> 1, smallHalf = (Math.min(3, w) - 1) >> 1;
   const fullFit = fitGeometry(-half, half), smallFit = fitGeometry(-smallHalf, smallHalf);
   for (let i = 0; i < src.length; i++) {
+    if (!Number.isFinite(src[i])) { out[i] = src[i]; continue; }
     let ww = w;
     if (adaptive && i > 0 && i < src.length - 1) {
       const g = Math.abs(src[i + 1] - src[i - 1]);
-      if (g > th) ww = Math.min(3, w);
+      if (Number.isFinite(g) && g > th) ww = Math.min(3, w);
     }
     const h2 = (ww - 1) >> 1;
     const s = Math.max(0, i - h2), e = Math.min(src.length - 1, i + h2);
     const m = e - s + 1;
     if (m < 3) { out[i] = src[i]; continue; }
-    const fit = s === i - h2 && e === i + h2 ? ww === w ? fullFit : smallFit : fitGeometry(s - i, e - i);
     let sy = 0, sxy = 0, sx2y = 0;
     for (let j = s; j <= e; j++) {
-      const x = j - i, y = src[j];
+      const y = src[j];
+      const x = j - i;
       sy += y; sxy += x * y; sx2y += x * x * y;
     }
+    if (!Number.isFinite(sy)) { out[i] = NaN; continue; }
+    const fit = s === i - h2 && e === i + h2 ? ww === w ? fullFit : smallFit : fitGeometry(s - i, e - i);
     if (Math.abs(fit.det) < 1e-12) { out[i] = src[i]; continue; }
     out[i] = (sy * fit.a - sxy * fit.b + sx2y * fit.c) / fit.det;
   }
@@ -75,31 +78,29 @@ export function sgSmooth(src: Float32Array, w: number, adaptive: boolean): Float
 
 export function smoothForDisplay(src: Float32Array, mode: string): Float32Array {
   const w = smoothBins.get();
+  if (w <= 1) return src;
   const half = (w - 1) >> 1;
-  const out = new Float32Array(src.length);
   if (mode === 'MAX_HOLD' || mode === 'MIN_HOLD') {
+    const out = new Float32Array(src.length);
     for (let i = 0; i < src.length; i++) {
       const s = Math.max(0, i - half), e = Math.min(src.length - 1, i + half);
-      let v = src[s];
+      let v = NaN;
       if (mode === 'MAX_HOLD') {
-        for (let j = s + 1; j <= e; j++) if (src[j] > v) v = src[j];
+        for (let j = s; j <= e; j++) {
+          const val = src[j];
+          if (!Number.isFinite(val)) continue;
+          if (!Number.isFinite(v) || val > v) v = val;
+        }
       } else {
-        for (let j = s + 1; j <= e; j++) if (src[j] < v) v = src[j];
+        for (let j = s; j <= e; j++) {
+          const val = src[j];
+          if (!Number.isFinite(val)) continue;
+          if (!Number.isFinite(v) || val < v) v = val;
+        }
       }
       out[i] = v;
     }
-  } else if (mode === 'MEDIAN') {
-    const tmp = new Float32Array(w);
-    for (let i = 0; i < src.length; i++) {
-      const s = Math.max(0, i - half), e = Math.min(src.length - 1, i + half);
-      let n = 0;
-      for (let j = s; j <= e; j++) tmp[n++] = src[j];
-      for (let a = 0; a < n - 1; a++) for (let b = a + 1; b < n; b++)
-        if (tmp[b] < tmp[a]) { const t = tmp[a]; tmp[a] = tmp[b]; tmp[b] = t; }
-      out[i] = tmp[n >> 1];
-    }
-  } else {
-    return sgSmooth(src, w, true);
+    return out;
   }
-  return out;
+  return sgSmooth(src, w, true);
 }

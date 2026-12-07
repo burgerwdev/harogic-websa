@@ -59,7 +59,7 @@ function init() {
   initTrigger();
   initWfRange();
   initKeypad();
-  initLevelUnit(() => { refreshLimitUnits(); updateChanTable(); requestRender(); });
+  initLevelUnit(() => { refreshLimitUnits(); updateChanTable(); updateInfoBar(); requestRender(); });
   syncToggleIcons();
   bindActions();
   bindCanvas();

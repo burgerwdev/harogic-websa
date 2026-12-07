@@ -2,8 +2,9 @@
 import * as S from '../core/store';
 import { formatBWHz } from '../core/fmt';
 import { t } from '../core/i18n';
+import { unitOffsetDb } from '../core/level';
 import { rbwMode, vbwMode, currentRBW, currentVBW } from '../ui/swpState';
-import { getDisplayRef } from '../ui/displayRef';
+import { getAbsoluteDisplayRef, getDisplayRange, getDisplayRef, hasDisplayBounds } from '../ui/displayRef';
 import { displayOffset, displayUnit } from '../ui/displayState';
 import { effectiveRefLevel } from '../ui/refState';
 import { setDomProperty } from '../ui/domState';
@@ -41,18 +42,23 @@ export function updateInfoBar() {
   if (swtLabel) setDomProperty(swtLabel, 'textContent', S.rtaMode ? t('bw_label') : t('swt'));
   // Ref retains the compensated reference setting while zoom has independent display bounds.
   const ref = getDisplayRef();
-  set('info-ref', ref.toFixed(1) + (displayUnit.get() === 'dB' ? ' dB' : ' dBm'));
+  const isRel = displayUnit.get() === 'dB';
+  const refShown = isRel ? ref : ref + unitOffsetDb(S.levelUnit);
+  set('info-ref', refShown.toFixed(1) + (isRel ? ' dB' : ` ${S.levelUnit}`));
   const hardwareRef = effectiveRefLevel.confirmedValue();
   if (hardwareRef !== null) {
     const detail = t('ref_hardware_detail', {
-      display: ref.toFixed(1), offset: displayOffset.get().toFixed(1), actual: hardwareRef.toFixed(1),
+      display: getAbsoluteDisplayRef().toFixed(1), offset: displayOffset.get().toFixed(1), actual: hardwareRef.toFixed(1),
     });
     for (const id of ['info-ref', 'input-ref']) {
       const element = document.getElementById(id);
-      if (element) setDomProperty(element, 'title', detail);
+      if (element && !(id === 'input-ref' && element.classList.contains('ref-warn'))) {
+        setDomProperty(element, 'title', id === 'info-ref' && isRel ? `${refShown.toFixed(1)} dB` : detail);
+      }
     }
   }
-  set('info-scale', `${Number(S.dbPerDiv.toFixed(2))} ${t('db_per_div')}`);
+  const shownDiv = hasDisplayBounds() ? getDisplayRange() / S.totalDivs : S.dbPerDiv;
+  set('info-scale', `${Number(shownDiv.toFixed(2))} ${t('db_per_div')}`);
   set('info-rbw', formatBWHz(currentRBW.get()) + (rbwMode.get() === 'auto' ? ' (auto)' : ''));
   set('info-vbw', vbwMode.get() === 'bypass' ? 'Bypass' : formatBWHz(currentVBW.get()));
   setSwt();

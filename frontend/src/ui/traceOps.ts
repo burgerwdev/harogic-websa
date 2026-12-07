@@ -1,17 +1,16 @@
 // Trace UI ops: tab switching / mode setting
 import * as S from '../core/store';
-import { centerHz, spanHz } from './freqState';
-import { refLevel } from './refState';
 import { currentRBW, currentVBW } from './swpState';
-import { rawToDisplayRef, setDisplayRef } from './displayRef';
+import { setRelativeDisplayRef } from './displayRef';
 import { updateInfoBar } from '../render/infobar';
 import { updateNormalizeStatusUI } from '../dsp/normalize';
-import { applyTraceMode } from '../dsp/traces';
+import { applyTraceMode, normalizedTraceTop, restoreAbsoluteTraceScale } from '../dsp/traces';
 import { normalizeAvgCount, setAverageCount } from '../dsp/accumulator';
 import { requestRender } from '../render/redraw';
 import { t } from '../core/i18n';
 import { displayUnit, smoothBins } from './displayState';
-import { peakThr } from './measurePrefs';
+import { findPeaks, peakListOn } from '../render/peaklist';
+import { getDisplayPowers, peakThresholdForTrace } from '../dsp/peaks';
 import { postRefNotice } from './refAutoScale';
 import { syncSelectValue } from './selectControl';
 
@@ -35,6 +34,7 @@ export function toggleFreeze() {
 }
 
 export function switchTraceTab(idx: number) {
+  const changedTrace = idx !== S.activeTraceIdx;
   S.setActiveTraceIdx(idx);
   document.querySelectorAll('.trace-btn').forEach(b => b.classList.remove('active'));
   const btns = document.querySelectorAll('.trace-btn');
@@ -44,11 +44,15 @@ export function switchTraceTab(idx: number) {
   if (sel) sel.value = t.mode === 'VIEW' ? (t.prevMode || 'CLEAR_WRITE') : t.mode;
   syncFreezeBtn();
   syncAvgUI();
-  const anyNorm = S.traces.some(x => x.isNormalized && x.reference);
+  const isNorm = !S.rtaMode && !!(t.reference && t.isNormalized);
   const previousUnit = displayUnit.get();
-  displayUnit.set((t.reference && t.isNormalized) ? 'dB' : (anyNorm ? 'dB' : 'dBm'));
-  setDisplayRef(previousUnit !== displayUnit.get() ? 'normalize' : 'mode',
-    displayUnit.get() === 'dB' ? 0.0 : rawToDisplayRef(refLevel.get()));
+  if (isNorm && (changedTrace || previousUnit !== 'dB')) {
+    displayUnit.set('dB');
+    t._normRefUserLocked = false;
+    setRelativeDisplayRef(normalizedTraceTop(t));
+  } else if (!isNorm && previousUnit === 'dB') {
+    restoreAbsoluteTraceScale();
+  }
   updateNormalizeStatusUI();
   updateInfoBar();
   requestRender();
@@ -63,19 +67,23 @@ export function clearRtaTrace() {
   arr[idx] = null;
   S.rtaAvgN[idx] = 0;
   S.rtaAvgSum[idx] = null;
+  S.rtaAvgBinCounts[idx] = null;
   S.rtaDone[idx] = false;
   S.setRtaDisplays(arr);
   S.setRtaDensity2d(null);
+  syncAvgUI();
   requestRender();
 }
 
 export function setTraceMode(mode: string) {
   const idx = S.activeTraceIdx;
   const previous = S.traces[idx].mode;
-  // VIEW freezes the existing cloud. Resuming or choosing another accumulator starts fresh.
-  if (mode !== 'VIEW' && mode !== previous) S.setRtaDensity2d(null);
+  if (mode !== 'VIEW' && mode !== previous && S.rtaDensity2d?.source !== 'live') {
+    S.setRtaDensity2d(null);
+  }
   applyTraceMode(S.traces[idx], mode);
-  resetRtaAverage(idx);
+  const preservingRtaAvg = mode === 'VIEW' || (previous === 'VIEW' && mode === 'AVERAGE' && S.rtaAvgN[idx] > 0);
+  if (!preservingRtaAvg) resetRtaAverage(idx);
   const sel = document.getElementById('select-trace-mode') as HTMLSelectElement | null;
   if (sel) sel.value = currentTraceMode();
   syncFreezeBtn();
@@ -108,7 +116,8 @@ const remembered: Record<TraceFamily, string> = { ...FAMILY_DEFAULT };
 
 /** Preset resets the per-session family choices along with the traces. */
 export function resetTraceFamilyModes(): void {
-  Object.assign(remembered, FAMILY_DEFAULT);
+  remembered.sdr = FAMILY_DEFAULT.sdr;
+  remembered.swept = FAMILY_DEFAULT.swept;
 }
 
 function traceFamily(sdr: boolean): TraceFamily {
@@ -121,7 +130,6 @@ function currentTraceMode(): string {
   return trace.mode === 'VIEW' ? (trace.prevMode ?? 'CLEAR_WRITE') : trace.mode;
 }
 
-/** Remember what the family being left was showing, so returning to it can restore that. */
 export function rememberTraceMode(sdr: boolean): void {
   remembered[traceFamily(sdr)] = currentTraceMode();
 }
@@ -130,12 +138,12 @@ export function rememberTraceMode(sdr: boolean): void {
 export function applyTraceFamilyMode(sdr: boolean): void {
   S.setRtaDensity2d(null);
   setTraceMode(remembered[traceFamily(sdr)]);
-  if (sdr && S.traces[S.activeTraceIdx].avgTargetRta == null) setTraceAverage(SDR_DEFAULT_AVG);
 }
 
 /** Reset RTA-specific accumulators when starting a fresh average. */
 function resetRtaAverage(idx: number): void {
   S.rtaAvgSum[idx] = null;
+  S.rtaAvgBinCounts[idx] = null;
   S.rtaAvgN[idx] = 0;
   S.rtaDone[idx] = false;
 }
@@ -149,12 +157,15 @@ export function syncAvgUI(): void {
   const sel = document.getElementById('select-trace-avg') as HTMLSelectElement | null;
   const depth = S.rtaMode ? (t.avgTargetRta ?? 16) : (t.avgTarget ?? 16);
   syncSelectValue(sel, String(depth));
+  const domSel = document.getElementById('select-trace-avg-domain') as HTMLSelectElement | null;
+  syncSelectValue(domSel, t.avgDomain === 'power' ? 'power' : 'log');
   const st = document.getElementById('trace-avg-status');
   if (!st) return;
   if (t.mode !== 'AVERAGE') { st.textContent = ''; return; }
   // RTA keeps its own accumulator, so the frame count lives in rtaAvgN (not traces[i].avgCount).
   const count = S.rtaMode ? S.rtaAvgN[idx] : t.avgCount;
-  st.textContent = depth ? `${depth}` : `∞ (${count})`;
+  const nextText = depth ? `${depth}` : `∞ (${count})`;
+  if (st.textContent !== nextText) st.textContent = nextText;
 }
 
 export function setTraceAverage(count: number): void {
@@ -163,33 +174,61 @@ export function setTraceAverage(count: number): void {
   if (S.rtaMode) trace.avgTargetRta = normalizeAvgCount(count);   // RTA depth is mode-private
   else setAverageCount(trace, count);
   resetRtaAverage(idx);
-  S.setRtaDensity2d(null);
+  if (S.rtaDensity2d?.source !== 'live') S.setRtaDensity2d(null);
   syncAvgUI();
   requestRender();
 }
 
-/** Export the active trace as CSV (metadata header + freq/power pairs). */
-// Peaks exactly as the peak list shows them (strongest first).
+export function setTraceAverageDomain(domain: 'log' | 'power'): void {
+  const idx = S.activeTraceIdx;
+  const trace = S.traces[idx];
+  const next = domain === 'power' ? 'power' : 'log';
+  if ((trace.avgDomain ?? 'log') === next) return;
+  trace.avgDomain = next;
+  trace.avgSum = null;
+  trace.avgBinCounts = null;
+  trace.avgCount = 0;
+  trace.done = false;
+  resetRtaAverage(idx);
+  if (S.rtaDensity2d?.source !== 'live') S.setRtaDensity2d(null);
+  syncAvgUI();
+  requestRender();
+}
+
+function csvAcquisition(freq: Float64Array) {
+  const rta = S.rtaMode ? S.rtaData : null;
+  const hasRtaWindow = rta && Number.isFinite(rta.startHz) && Number.isFinite(rta.stopHz) && rta.stopHz > rta.startHz;
+  const lo = hasRtaWindow ? rta.startHz : freq[0];
+  const hi = hasRtaWindow ? rta.stopHz : freq[freq.length - 1];
+  const trace = S.traces[S.activeTraceIdx];
+  const bandwidth = S.rtaMode ? undefined : trace.swpBandwidth;
+  return {
+    center: (lo + hi) / 2, span: hi - lo, rbw: bandwidth?.rbw ?? currentRBW.get(),
+    vbw: bandwidth?.vbw ?? currentVBW.get(), unit: !S.rtaMode && trace.isNormalized ? 'dB' : 'dBm',
+  };
+}
+
 export function exportPeakListCsv(): void {
-  const peaks = S.peakMarks as any[] | null;
-  if (!peaks || !peaks.length) return;
-  const ampOf = (p: any): number | null => (Number.isFinite(p?.amp) ? p.amp : null);
-  let strongest = -Infinity;
-  peaks.forEach((p) => { const a = ampOf(p); if (a !== null && a > strongest) strongest = a; });
-  const thr = String(peakThr.get());
+  if (!peakListOn()) return;
+  const powers = getDisplayPowers();
+  const freq: Float64Array | null = S.rtaMode ? S.rtaData?.freq : S.freqArray;
+  if (!powers?.length || powers.length !== freq?.length) return;
+  const thr = peakThresholdForTrace(powers, S.activeTraceIdx);
+  const peaks = findPeaks(powers, undefined, freq, thr);
+  if (!peaks.length) return;
+  const strongest = peaks[0].amp;
+  const { center, span, rbw, unit } = csvAcquisition(freq);
+  const isRelDb = unit === 'dB';
   const head = [
     '# peak_list',
-    `center_hz=${centerHz.get()}`, `span_hz=${spanHz.get()}`,
-    `rbw_hz=${currentRBW.get()}`, `threshold_dbm=${thr}`,
-    `smooth_bins=${smoothBins.get()}`, `time=${new Date().toISOString()}`,
-    'n,bin,freq_hz,level_dbm,delta_from_strongest_db',
+    `center_hz=${center}`, `span_hz=${span}`,
+    `rbw_hz=${rbw}`, `${isRelDb ? 'threshold_db' : 'threshold_dbm'}=${thr}`,
+    `display_unit=${unit}`,
+    `smooth_bins=${S.rtaMode ? 1 : smoothBins.get()}`, `time=${new Date().toISOString()}`,
+    `n,bin,freq_hz,${isRelDb ? 'level_db' : 'level_dbm'},delta_from_strongest_db`,
   ];
-  const rows = peaks.map((p) => {
-    const amp = ampOf(p);
-    const delta = amp !== null && Number.isFinite(strongest) ? (strongest - amp).toFixed(3) : '';
-    return `${p.n ?? ''},${Number.isFinite(p.idx) ? p.idx : ''},${Number(p.f).toFixed(3)},` +
-      `${amp === null ? '' : amp.toFixed(3)},${delta}`;
-  });
+  const rows = peaks.map((p, i) =>
+    `${i + 1},${p.idx},${p.f.toFixed(3)},${p.amp.toFixed(3)},${(strongest - p.amp).toFixed(3)}`);
   const blob = new Blob([head.concat(rows).join('\n')], { type: 'text/csv;charset=utf-8' });
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
@@ -209,13 +248,14 @@ export function exportActiveTraceCsv(): void {
     return;
   }
   const n = powers.length;
+  const { center, span, rbw, vbw, unit } = csvAcquisition(freq);
   const head = [
     `# trace=T${trace.id}`, `mode=${trace.mode}`,
-    `center_hz=${S.rtaMode ? (freq[0] + freq[n - 1]) / 2 : centerHz.get()}`,
-    `span_hz=${S.rtaMode ? freq[n - 1] - freq[0] : spanHz.get()}`,
-    `rbw_hz=${currentRBW.get()}`, `vbw_hz=${currentVBW.get()}`,
-    `display_unit=${S.rtaMode ? 'dBm' : displayUnit.get()}`, `normalized=${!S.rtaMode && trace.isNormalized}`,
-    `smooth_bins=${smoothBins.get()}`, `time=${new Date().toISOString()}`,
+    `center_hz=${center}`,
+    `span_hz=${span}`,
+    `rbw_hz=${rbw}`, `vbw_hz=${vbw}`,
+    `display_unit=${unit}`, `normalized=${!S.rtaMode && trace.isNormalized}`,
+    `smooth_bins=${S.rtaMode ? 1 : smoothBins.get()}`, `time=${new Date().toISOString()}`,
     'freq_hz,power',
   ];
   const rows: string[] = [];

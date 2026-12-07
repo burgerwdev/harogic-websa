@@ -41,7 +41,7 @@ export function clearRtaAccum() {
   S.setRtaDensity2d(null);
   for (let ti = 0; ti < S.rtaDisplays.length; ti++) S.rtaDisplays[ti] = null;
   for (let ti = 0; ti < S.rtaAvgN.length; ti++) {
-    S.rtaAvgN[ti] = 0; S.rtaAvgSum[ti] = null; S.rtaDone[ti] = false;
+    S.rtaAvgN[ti] = 0; S.rtaAvgSum[ti] = null; S.rtaAvgBinCounts[ti] = null; S.rtaDone[ti] = false;
   }
   S.resetWaterfall();
   requestRender();
@@ -79,6 +79,7 @@ export function setRtaDensSource(source: 'trace' | 'live') {
   const sel = document.getElementById('select-rta-dens-source') as HTMLSelectElement | null;
   if (sel) sel.value = source;
   try { localStorage.setItem('rta-dens-source', source); } catch { /* ignore */ }
+  requestRender();
 }
 
 /** Layer visibility is display-only: it never touches trace modes, markers or history. */
@@ -188,23 +189,30 @@ export function rtaSpanStep(delta: number) {
 export function rtaSpanFull() {
   const sel = document.getElementById('select-rta-span') as HTMLSelectElement | null;
   if (!sel || sel.options.length === 0) return;
-  sel.value = sel.options[0].value;   // options are sorted largest first (50.8M)
+  const fullVal = sel.options[0].value;
+  if (sel.value === fullVal && S.rtaData && Math.abs((S.rtaData.stopHz - S.rtaData.startHz) - parseFloat(fullVal)) < 1000) {
+    return;
+  }
+  sel.value = fullVal;   // options are sorted largest first (50.8M)
   applyRta();
 }
 
 export function applyRta() {
-  const c = parseFloat((document.getElementById('input-rta-center') as HTMLInputElement).value || '1000');
+  const inputEl = document.getElementById('input-rta-center') as HTMLInputElement | null;
+  const rawText = inputEl?.value?.trim() ?? '';
+  const c = rawText === '' ? NaN : parseFloat(rawText);
   const u = units().rta_center || 'MHz';
-  const requestedCenter = isFinite(c)
+  const requestedCenter = isFinite(c) && c > 0
     ? (u === 'GHz' ? c * 1e9 : u === 'kHz' ? c * 1e3 : c * 1e6)
-    : 1e9;
+    : NaN;
   const spanEl = document.getElementById('select-rta-span') as HTMLSelectElement | null;
   const requestedSpan = spanEl ? (parseFloat(spanEl.value) || 50781250) : 50781250;
-  const window = normalizeCenterSpan(
-    requestedCenter, requestedSpan, S.FREQ_MIN, S.FREQ_MAX, 1000);
+  const window = Number.isFinite(requestedCenter)
+    ? normalizeCenterSpan(requestedCenter, requestedSpan, S.FREQ_MIN, S.FREQ_MAX, 1000)
+    : null;
   if (!validateFrequencyWindow(window, ['input-rta-center'])) return;
-  clearRtaAccum();
   const request_id = beginFrequencyCommit('rta-freq-settings', window!);
+  if (!send({ cmd: 'SET_RTA', center: window!.center, span: window!.span, request_id })) return;
+  clearRtaAccum();
   beginRtaAxisTransition(request_id);
-  send({ cmd: 'SET_RTA', center: window!.center, span: window!.span, request_id });
 }

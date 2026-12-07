@@ -9,7 +9,7 @@ const BASEBAND_VERSION: u32 = 2;
 const IQ_SCALE: f32 = 1.0 / 32768.0;
 pub const MAX_BASEBAND_SAMPLES: usize = 65_536;
 
-pub(crate) fn append_f32_le(output: &mut Vec<u8>, samples: &[f32]) {
+pub fn append_f32_le(output: &mut Vec<u8>, samples: &[f32]) {
     #[cfg(target_endian = "little")]
     // f32 has no padding; the borrowed bytes remain valid throughout the copy.
     output.extend_from_slice(unsafe { std::slice::from_raw_parts(samples.as_ptr().cast(), std::mem::size_of_val(samples)) });
@@ -340,6 +340,34 @@ pub fn encode_decode_event(json: &[u8]) -> Result<Vec<u8>, &'static str> {
     Ok(frame)
 }
 
+pub fn append_f64_le(out: &mut Vec<u8>, samples: &[f64]) {
+    #[cfg(target_endian = "little")]
+    {
+        let bytes = unsafe {
+            std::slice::from_raw_parts(samples.as_ptr().cast::<u8>(), std::mem::size_of_val(samples))
+        };
+        out.extend_from_slice(bytes);
+    }
+    #[cfg(not(target_endian = "little"))]
+    for sample in samples {
+        out.extend_from_slice(&sample.to_le_bytes());
+    }
+}
+
+pub fn append_u16_le(out: &mut Vec<u8>, samples: &[u16]) {
+    #[cfg(target_endian = "little")]
+    {
+        let bytes = unsafe {
+            std::slice::from_raw_parts(samples.as_ptr().cast::<u8>(), std::mem::size_of_val(samples))
+        };
+        out.extend_from_slice(bytes);
+    }
+    #[cfg(not(target_endian = "little"))]
+    for sample in samples {
+        out.extend_from_slice(&sample.to_le_bytes());
+    }
+}
+
 pub fn encode_rta(
     version: u32,
     freq: &[f64],
@@ -348,6 +376,19 @@ pub fn encode_rta(
     max_density: u16,
     start_hz: f64,
     stop_hz: f64,
+) -> Result<Vec<u8>, &'static str> {
+    encode_rta_with_capacity(version, freq, spec, waterfall, max_density, start_hz, stop_hz, 0)
+}
+
+pub fn encode_rta_with_capacity(
+    version: u32,
+    freq: &[f64],
+    spec: &[f32],
+    waterfall: &[u16],
+    max_density: u16,
+    start_hz: f64,
+    stop_hz: f64,
+    extra_capacity: usize,
 ) -> Result<Vec<u8>, &'static str> {
     let points = u32::try_from(spec.len()).map_err(|_| "RTA frame too large")?;
     let wf_len = u16::try_from(waterfall.len()).map_err(|_| "RTA waterfall too large")?;
@@ -360,22 +401,16 @@ pub fn encode_rta(
     {
         return Err("invalid RTA frame");
     }
-    let mut frame = Vec::with_capacity(32 + freq.len() * 12 + waterfall.len() * 2);
+    let mut frame = Vec::with_capacity(32 + freq.len() * 12 + waterfall.len() * 2 + extra_capacity);
     frame.extend_from_slice(b"RTAF");
     frame.extend_from_slice(&version.to_le_bytes());
     frame.extend_from_slice(&points.to_le_bytes());
     frame.extend_from_slice(&wf_len.to_le_bytes());
     frame.extend_from_slice(&max_density.to_le_bytes());
     frame.extend_from_slice(&start_hz.to_le_bytes());
-    for hz in freq {
-        frame.extend_from_slice(&hz.to_le_bytes());
-    }
-    for dbm in spec {
-        frame.extend_from_slice(&dbm.to_le_bytes());
-    }
-    for value in waterfall {
-        frame.extend_from_slice(&value.to_le_bytes());
-    }
+    append_f64_le(&mut frame, freq);
+    append_f32_le(&mut frame, spec);
+    append_u16_le(&mut frame, waterfall);
     frame.extend_from_slice(&stop_hz.to_le_bytes());
     Ok(frame)
 }

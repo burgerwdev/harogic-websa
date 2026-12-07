@@ -56,7 +56,12 @@ impl DevState {
                             self.rta_trigger_generation += 1;
                             self.apply_rta_trigger_actual(actual, false);
                         }
-                        Ok(_) => self.clear_rta_trigger(false),
+                        Ok(actual) => {
+                            self.retire_rta(SdkFailure {
+                                status: actual.last_sdk_status,
+                                message: message.clone(),
+                            });
+                        }
                         // A rejected profile can retain its owner only when its
                         // restored capture can still be queried successfully.
                         Err(readback) => self.retire_rta(readback),
@@ -148,7 +153,7 @@ impl DevState {
         self.rta_trigger_generation += 1;
         self.apply_rta_trigger_actual(g.trigger, false);
         self.rta_actual = json!({
-            "center": self.rta_center,
+            "center": (g.start + g.stop) / 2.0,
             "span": g.stop - g.start,
             "start": g.start,
             "stop": g.stop,

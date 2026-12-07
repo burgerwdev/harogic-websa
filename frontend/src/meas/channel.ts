@@ -5,6 +5,8 @@
 // the channel / adjacent / OBW bands are shaded over the plot.
 import * as S from '../core/store';
 import { centerHz } from '../ui/freqState';
+import { markerDisplayFreqHz } from '../core/markerCommon';
+import { lowerBound } from '../dsp/grid';
 import { getActiveAbsolutePowers } from '../dsp/absoluteTrace';
 import { acpr, occupiedBandwidth } from '../dsp/channel';
 import { getX } from '../render/plot';
@@ -24,11 +26,9 @@ function num(id: string, dflt: number): number {
   return Number.isFinite(v) ? v : dflt;
 }
 
-/** Channel centre: marker 1 when it is on, otherwise the sweep centre. */
 function defaultCenterHz(): number {
-  const m = S.markers[0];
-  if (m && m.enabled && m.freq) return m.freq;
-  return centerHz.get();
+  const m1 = S.markers[0];
+  return m1.enabled && m1.mode !== 'OFF' ? markerDisplayFreqHz(m1) : centerHz.get();
 }
 
 export function measureChannel(): void {
@@ -37,8 +37,9 @@ export function measureChannel(): void {
   const fa = S.freqArray;
   if (!dp || !fa || fa.length < 2) { clearChannel(); return; }
   const centerEl = document.getElementById('input-chan-center') as HTMLInputElement | null;
-  if (centerEl && !centerEl.value.trim()) centerEl.value = (defaultCenterHz() / 1e6).toFixed(4);
-  const center = num('input-chan-center', defaultCenterHz() / 1e6) * 1e6;
+  const centerMHz = num('input-chan-center', defaultCenterHz() / 1e6);
+  if (centerEl && !centerEl.value.trim()) centerEl.value = String(centerMHz);
+  const center = centerMHz * 1e6;
   const chBw = Math.max(1e3, num('input-chan-bw', 1) * 1e6);
   const pct = num('select-chan-obw', 99);
   const offset = Math.max(0, num('input-chan-offset', 2) * 1e6);
@@ -112,10 +113,7 @@ function freqToX(f: number): number {
   const fa = S.freqArray;
   if (!fa || fa.length < 2) return plotRect().x;
   const n = fa.length;
-  let i1 = n - 1;
-  for (let i = 0; i < n; i++) {
-    if (fa[i] >= f) { i1 = i; break; }
-  }
+  const i1 = Math.min(n - 1, lowerBound(fa, f));
   const i0 = i1 > 0 ? i1 - 1 : 0;
   if (fa[i1] === fa[i0]) return getX(i0, n);
   return getX(i0 + ((f - fa[i0]) / (fa[i1] - fa[i0])) * (i1 - i0), n);
@@ -138,15 +136,25 @@ export function renderChannel(_powers: Float32Array): void {
   let x2 = freqToX(r.centerHz + r.channelBw / 2);
   c.fillStyle = 'rgba(0,170,255,0.10)';
   c.fillRect(x1, p.y, Math.max(1, x2 - x1), p.h);
-  // Adjacent channel bands
+  const fa = S.freqArray;
+  const fMin = fa && fa.length ? fa[0] : -Infinity;
+  const fMax = fa && fa.length ? fa[fa.length - 1] : Infinity;
   if (r.acpOffset > 0) {
     c.fillStyle = 'rgba(255,140,0,0.10)';
-    x1 = freqToX(r.centerHz - r.acpOffset - r.acpBw / 2);
-    x2 = freqToX(r.centerHz - r.acpOffset + r.acpBw / 2);
-    c.fillRect(x1, p.y, Math.max(1, x2 - x1), p.h);
-    x1 = freqToX(r.centerHz + r.acpOffset - r.acpBw / 2);
-    x2 = freqToX(r.centerHz + r.acpOffset + r.acpBw / 2);
-    c.fillRect(x1, p.y, Math.max(1, x2 - x1), p.h);
+    const lLo = r.centerHz - r.acpOffset - r.acpBw / 2;
+    const lHi = r.centerHz - r.acpOffset + r.acpBw / 2;
+    if (lHi >= fMin && lLo <= fMax) {
+      x1 = freqToX(lLo);
+      x2 = freqToX(lHi);
+      c.fillRect(x1, p.y, Math.max(1, x2 - x1), p.h);
+    }
+    const uLo = r.centerHz + r.acpOffset - r.acpBw / 2;
+    const uHi = r.centerHz + r.acpOffset + r.acpBw / 2;
+    if (uHi >= fMin && uLo <= fMax) {
+      x1 = freqToX(uLo);
+      x2 = freqToX(uHi);
+      c.fillRect(x1, p.y, Math.max(1, x2 - x1), p.h);
+    }
   }
   // OBW edges + label
   if (r.obw !== null && r.obwLow !== null && r.obwHigh !== null) {

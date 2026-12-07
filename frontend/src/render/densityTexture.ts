@@ -106,8 +106,11 @@ export class DensityTexture {
   private source: Float32Array | null = null;
   private first = 0;
   private end = 0;
+  private dirty = false;
   private limit = 0;
   private failed = false;
+
+  markDirty(): void { this.dirty = true; }
 
   constructor() {
     this.gl = this.canvas.getContext('webgl2', {
@@ -124,7 +127,7 @@ export class DensityTexture {
   private reset(): void {
     this.program = null; this.buffer = null; this.raster = null; this.palette = null;
     this.source = null; this.colours = null; this.columns = this.bins = 0;
-    this.first = this.end = 0;
+    this.first = this.end = 0; this.dirty = false;
   }
 
   private init(): boolean {
@@ -186,7 +189,7 @@ export class DensityTexture {
       this.columns = f.columns; this.bins = f.bins; this.source = null;
       this.first = this.end = 0;
     }
-    if (f.changed || this.source !== f.raster) {
+    if (f.changed || this.dirty || this.source !== f.raster) {
       gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, this.raster);
       const first = this.end ? Math.min(this.first, f.bounds.firstBin) : f.bounds.firstBin;
       const end = Math.max(this.end, f.bounds.endBin);
@@ -194,6 +197,7 @@ export class DensityTexture {
         gl.RED, gl.FLOAT, f.raster.subarray(first * f.columns, end * f.columns));
       this.first = f.bounds.firstBin; this.end = f.bounds.endBin;
       this.source = f.raster;
+      this.dirty = false;
     }
     if (this.colours !== f.palette) {
       if (!this.palette) this.palette = this.texture(1, 256, 256, gl.RGBA32F);

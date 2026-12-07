@@ -203,10 +203,10 @@ export const traces: TraceState[] = [
 
 // Markers
 export const markers: MarkerState[] = [
-  { id: 1, enabled: false, mode: 'OFF', idx: 0, refId: 1, freq: null, tracking: false },
-  { id: 2, enabled: false, mode: 'OFF', idx: 0, refId: 1, freq: null, tracking: false },
-  { id: 3, enabled: false, mode: 'OFF', idx: 0, refId: 1, freq: null, tracking: false },
-  { id: 4, enabled: false, mode: 'OFF', idx: 0, refId: 1, freq: null, tracking: false },
+  { id: 1, enabled: false, mode: 'OFF', idx: 0, refId: 2, traceId: null, freq: null, tracking: false },
+  { id: 2, enabled: false, mode: 'OFF', idx: 0, refId: 1, traceId: null, freq: null, tracking: false },
+  { id: 3, enabled: false, mode: 'OFF', idx: 0, refId: 1, traceId: null, freq: null, tracking: false },
+  { id: 4, enabled: false, mode: 'OFF', idx: 0, refId: 1, traceId: null, freq: null, tracking: false },
 ];
 
 // Measurement state
@@ -283,9 +283,9 @@ export type {
 } from './model';
 export {
   activeMkrId, activeTraceIdx, ampRes, chanRes, freqArray, freqVersion, harm, harmAccum,
-  lastHarmList, m3dB, peakMarks, pnmCarAcc, pnmData, rtaAvgN, rtaAvgSum, rtaData,
+  lastHarmList, m3dB, peakMarks, pnmCarAcc, pnmData, rtaAvgBinCounts, rtaAvgN, rtaAvgSum, rtaData,
   rtaDensity2d, rtaDisplays, rtaDone, setActiveMkrId, setActiveTraceIdx, setAmpRes,
   setChanRes, setFreqArray, setFreqVersion, setHarm, setHarmAccum, setLastHarmList, setM3dB,
   setPeakMarks, setPnmCarAcc, setPnmData, setRtaData,
-  setRtaDensity2d, setRtaDisplays, setStdSnap, stdSnap,
+  setRtaDensity2d, setRtaDisplays, setStdSnap, setSwpPower, stdSnap, swpPower,
 } from './results';

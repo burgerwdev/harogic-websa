@@ -25,7 +25,7 @@ let socket: DisplaySocket;
 let clock = 1000;
 
 /** Minimal valid native RTAF with an optional changed frequency grid. */
-function feed(peakDb: number, shift = 0, version = 1, points = 32) {
+function feed(peakDb: number, shift = 0, version = 1, points = 32, missingBins: number[] = []) {
 	const data = new ArrayBuffer(24 + points * 12 + 2 + 8);
 	new Uint8Array(data, 0, 4).set([82, 84, 65, 70]);
 	const hdr = new DataView(data);
@@ -38,6 +38,7 @@ function feed(peakDb: number, shift = 0, version = 1, points = 32) {
 	for (let i = 0; i < points; i++) freq[i] = 1e9 + i * 100 + shift;
 	spec.fill(-120);
 	spec[16] = peakDb;
+	for (const bin of missingBins) spec[bin] = NaN;
   hdr.setFloat64(data.byteLength - 8, 1e9 + points * 100, true);
 	socket.onmessage!({ data } as MessageEvent);
 }
@@ -74,6 +75,14 @@ beforeEach(() => {
 
 describe.each([false, true])('processed active-trace density (SDR=%s)', (sdr) => {
 	beforeEach(() => { S.setSdrMode(sdr); rtaDensSource.set('trace'); });
+
+	it('preserves missing native samples even with swept Gap Fill enabled', () => {
+		S.setCurrentGapFill(true);
+		feed(-40, 0, 1, 32, [0, 15, 31]);
+		const display = S.rtaDisplays[0]!;
+		expect([display[0], display[15], display[31]]).toEqual([NaN, NaN, NaN]);
+		expect(display[16]).toBe(-40);
+	});
 	it('reprojects retained SDR occupancy when display bounds move', () => {
 		S.setSdrMode(true);
 		zoomEnabled.set(true);

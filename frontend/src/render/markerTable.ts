@@ -1,26 +1,42 @@
 // Marker table (fixed layout)
 import * as S from '../core/store';
-import { fmtReadoutLevel } from '../core/level';
+import { fmtReadoutLevelFor } from '../core/level';
 import { formatFreqHz } from '../core/fmt';
-import { markerFreqHz } from '../core/markerCommon';
+import { clampBin, markerDisplayFreqHz } from '../core/markerCommon';
 import { requestRender } from './redraw';
 import { t } from '../core/i18n';
-import { assignMarkerToBestPeak } from '../dsp/markerTracking';
+import { assignMarkerToBestPeak, updateTrackingMarkers } from '../dsp/markerTracking';
+import { getMarkerPowers, isMarkerRelativeDb } from '../dsp/peaks';
 import { updateMarkersAllBtn } from '../ui/panels/markers';
 import { setDomAttribute, setDomProperty } from '../ui/domState';
 import { syncSelectValue } from '../ui/selectControl';
+
+function defaultRefIdFor(id: number): number {
+  return id === 1 ? 2 : 1;
+}
+
+export function formatSignedDeltaFreq(df: number): string {
+  if (!Number.isFinite(df)) return '-';
+  const sign = df > 0 ? '+' : df < 0 ? '-' : '';
+  return `Δ${sign}${formatFreqHz(Math.abs(df))}`;
+}
+
+export function formatSignedDeltaDb(da: number): string {
+  if (!Number.isFinite(da)) return 'Δ-';
+  const sign = da > 0 ? '+' : '';
+  return `Δ${sign}${da.toFixed(2)} dB`;
+}
 
 export function initMarkerTable() {
   const tbody = document.getElementById('marker-tbody');
   if (!tbody || tbody.children.length) return;
   S.markers.forEach((m, mi) => {
+    if (m.refId === m.id) m.refId = defaultRefIdFor(m.id);
     const tr = document.createElement('tr');
     tr.dataset.mid = String(m.id);
 
     const td0 = document.createElement('td');
     td0.className = 'mk-cell';
-    // Active-marker indicator: click it to make this the active marker (the same as the
-    // right-hand Marker buttons). The M toggle next to it still switches on/off.
     const activeBtn = document.createElement('button');
     activeBtn.className = 'mk-active';
     activeBtn.type = 'button';
@@ -49,7 +65,6 @@ export function initMarkerTable() {
 
     const td1 = document.createElement('td');
     const sel = document.createElement('select');
-    // OFF is not offered: the M toggle already switches the marker on/off.
     ['NORMAL', 'DELTA'].forEach(o => {
       const op = document.createElement('option'); op.value = o; op.textContent = o; sel.appendChild(op);
     });
@@ -61,15 +76,36 @@ export function initMarkerTable() {
     const td4 = document.createElement('td');
     const selr = document.createElement('select');
     for (let i = 0; i < 4; i++) {
+      if (i + 1 === m.id) continue;
       const op = document.createElement('option'); op.value = String(i + 1); op.textContent = `M${i + 1}`; selr.appendChild(op);
     }
     selr.value = String(m.refId);
     selr.onchange = () => {
-      m.refId = parseInt(selr.value);
+      const next = parseInt(selr.value, 10);
+      if (next !== m.id) m.refId = next;
       if (m.mode !== 'OFF') m.mode = 'DELTA';
       requestRender();
     };
     td4.appendChild(selr); tr.appendChild(td4);
+
+    const td5 = document.createElement('td');
+    const selt = document.createElement('select');
+    selt.className = 'mk-trace-select';
+    const activeOpt = document.createElement('option');
+    activeOpt.value = '0';
+    activeOpt.textContent = t('mk_trace_active');
+    selt.appendChild(activeOpt);
+    for (let i = 1; i <= 4; i++) {
+      const op = document.createElement('option'); op.value = String(i); op.textContent = `T${i}`; selt.appendChild(op);
+    }
+    selt.value = String(m.traceId ?? 0);
+    selt.onchange = () => {
+      const v = parseInt(selt.value, 10);
+      m.traceId = v >= 1 && v <= 4 ? v : null;
+      if (m.tracking) updateTrackingMarkers();
+      requestRender();
+    };
+    td5.appendChild(selt); tr.appendChild(td5);
 
     tbody.appendChild(tr);
   });
@@ -85,9 +121,11 @@ export function updateMarkerTable(powers: Float32Array | null) {
     const id = Number(btn.getAttribute('data-marker-select'));
     btn.classList.toggle('active', anyOn && id === S.activeMkrId);
   });
+  const activeTraceLabel = t('mk_trace_active');
   S.markers.forEach((m, i) => {
     const row = tbody.children[i] as HTMLTableRowElement;
     if (!row) return;
+    if (m.refId === m.id) m.refId = defaultRefIdFor(m.id);
     const cells = row.children;
     const markerToggle = cells[0].querySelector('.marker-toggle') as HTMLButtonElement;
     const activeBtn = cells[0].querySelector('.mk-active') as HTMLButtonElement | null;
@@ -104,19 +142,38 @@ export function updateMarkerTable(powers: Float32Array | null) {
     const selRef = cells[4].querySelector('select') as HTMLSelectElement;
     syncSelectValue(selRef, String(m.refId));
     setDomProperty(selRef, 'disabled', !markerOn);
+    const selTrace = cells[5]?.querySelector('select') as HTMLSelectElement | null;
+    if (selTrace) {
+      if (selTrace.options[0] && selTrace.options[0].textContent !== activeTraceLabel) {
+        selTrace.options[0].textContent = activeTraceLabel;
+      }
+      syncSelectValue(selTrace, String(m.traceId ?? 0));
+      setDomProperty(selTrace, 'disabled', !markerOn);
+    }
 
     let fStr = '-', aStr = '-';
-    if (m.enabled && m.mode !== 'OFF' && powers) {
-      const idx = Math.min(m.idx, powers.length - 1);
-      const f = markerFreqHz(idx), a = powers[idx];
-      if (m.mode === 'NORMAL') { fStr = formatFreqHz(f); aStr = fmtReadoutLevel(a); }
-      else if (m.mode === 'DELTA') {
+    const mp = m.traceId != null ? getMarkerPowers(m) : (powers ?? getMarkerPowers(m));
+    if (markerOn && mp && mp.length > 0) {
+      const idx = clampBin(m.idx, mp.length);
+      const f = markerDisplayFreqHz(m, idx), a = mp[idx];
+      const relM = isMarkerRelativeDb(m);
+      const lvl = fmtReadoutLevelFor(a, relM);
+      if (m.mode === 'NORMAL') {
+        fStr = formatFreqHz(f);
+        aStr = lvl;
+      } else if (m.mode === 'DELTA') {
         const ref = S.markers.find(x => x.id === m.refId);
-        if (ref) {
-          const rf = markerFreqHz(Math.min(ref.idx, powers.length - 1));
-          const ra = powers[Math.min(ref.idx, powers.length - 1)];
-          fStr = 'Δ' + formatFreqHz(Math.abs(f - rf)) + ' / ' + formatFreqHz(f);
-          aStr = `Δ${(a - ra).toFixed(2)} dBc / ${fmtReadoutLevel(a)}`;
+        if (ref && ref.id !== m.id && ref.enabled && ref.mode !== 'OFF') {
+          const rp = ref.traceId != null ? getMarkerPowers(ref) : (powers ?? getMarkerPowers(ref));
+          const rIdx = rp && rp.length > 0 ? clampBin(ref.idx, rp.length) : clampBin(ref.idx, mp.length);
+          const rf = markerDisplayFreqHz(ref, rIdx);
+          const ra = rp && rp.length > 0 ? rp[rIdx] : NaN;
+          const sameDomain = relM === isMarkerRelativeDb(ref);
+          fStr = `${formatSignedDeltaFreq(f - rf)} / ${formatFreqHz(f)}`;
+          aStr = `${sameDomain ? formatSignedDeltaDb(a - ra) : 'Δ-'} / ${lvl}`;
+        } else {
+          fStr = `- / ${formatFreqHz(f)}`;
+          aStr = `- / ${lvl}`;
         }
       }
     }
@@ -127,8 +184,8 @@ export function updateMarkerTable(powers: Float32Array | null) {
   const trackingButton = document.getElementById('btn-marker-tracking');
   if (active && trackingButton) {
     setDomProperty(trackingButton, 'textContent', t('tracking'));
-    trackingButton.classList.toggle('active', active.tracking);
-    setDomAttribute(trackingButton, 'aria-pressed', String(active.tracking));
+    trackingButton.classList.toggle('active', active.enabled && active.mode !== 'OFF' && active.tracking);
+    setDomAttribute(trackingButton, 'aria-pressed', String(active.enabled && active.mode !== 'OFF' && active.tracking));
   }
 }
 
@@ -136,8 +193,16 @@ function toggleMarkerEnabled(id: number) {
   const marker = S.markers.find(item => item.id === id);
   if (!marker) return;
   marker.enabled = !marker.enabled;
-  if (marker.enabled && marker.mode === 'OFF') marker.mode = 'NORMAL';
-  if (marker.enabled) assignMarkerToBestPeak(marker);
+  if (!marker.enabled) {
+    marker.tracking = false;
+    if (S.activeMkrId === id) {
+      const remaining = S.markers.find(other => other.enabled && other.mode !== 'OFF');
+      if (remaining) S.setActiveMkrId(remaining.id);
+    }
+  } else {
+    if (marker.mode === 'OFF') marker.mode = 'NORMAL';
+    if (marker.freq == null) assignMarkerToBestPeak(marker);
+  }
   updateMarkersAllBtn();
   requestRender();
 }
@@ -149,8 +214,11 @@ function updateMarkerMode(id: number, mode: string) {
     m.enabled = false;
     m.mode = 'OFF';
     m.tracking = false;
+  } else {
+    m.enabled = true;
+    m.mode = mode;
+    if (mode === 'DELTA' && m.refId === m.id) m.refId = defaultRefIdFor(m.id);
   }
-  else { m.enabled = true; m.mode = mode; }
   updateMarkersAllBtn();
   requestRender();
 }

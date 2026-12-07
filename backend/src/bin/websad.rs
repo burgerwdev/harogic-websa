@@ -127,7 +127,10 @@ use std::{
     time::Duration,
 };
 use tokio::sync::{mpsc, Notify};
-use websa_channelizer::{coarse_passband_hz, encode_rta, BasebandFramer, FineBank, PfbStream};
+use websa_channelizer::{
+    append_f32_le, append_f64_le, coarse_passband_hz, encode_rta, encode_rta_with_capacity,
+    BasebandFramer, FineBank, PfbStream,
+};
 
 const STATUS_PERIOD: Duration = Duration::from_secs(1);
 
@@ -738,6 +741,7 @@ impl DevState {
         self.invalidate_observation();
         self.config_version += 1;
         self.freq_version += 1;
+        self.last_freq = None;
         Ok(())
     }
 
@@ -1083,9 +1087,16 @@ impl DevState {
                         self.note_auto_acquisition(frame.trigger.last_sdk_status);
                         self.rta_frames += 1;
                         self.apply_rta_trigger_actual(frame.trigger, true);
-                        self.observe_peak(&frame.power, None);
+                        if frame.trigger.last_sdk_status != -12 {
+                            self.observe_peak(&frame.power, None);
+                        }
                         let complete = frame.trigger.complete == 1;
-                        let encoded = self.attach_rta_trigger(Self::encode_hardware_rta(self.freq_version as u32, frame));
+                        let metadata = self.rta_trigger_actual.to_string();
+                        let encoded = Self::encode_hardware_rta_with_trigger(
+                            self.freq_version as u32,
+                            frame,
+                            Some(metadata.as_bytes()),
+                        );
                         if complete { self.rta_completed_frame = Some(encoded.clone()); }
                         return encoded;
                     }
@@ -1143,19 +1154,31 @@ impl DevState {
         ))
     }
 
+    #[cfg(test)]
     fn encode_hardware_rta(version: u32, frame: RtaFrame) -> Vec<u8> {
+        Self::encode_hardware_rta_with_trigger(version, frame, None)
+    }
+
+    fn encode_hardware_rta_with_trigger(version: u32, frame: RtaFrame, trigger_json: Option<&[u8]>) -> Vec<u8> {
         let waterfall_len = 224;
-        let mut waterfall = vec![0u16; waterfall_len];
+        let mut waterfall = [0u16; 224];
         for (index, value) in waterfall.iter_mut().enumerate() {
             let from = index * frame.power.len() / waterfall_len;
-            let to = ((index + 1) * frame.power.len() / waterfall_len).max(from + 1);
+            let to = ((index + 1) * frame.power.len() / waterfall_len)
+                .max(from + 1)
+                .min(frame.power.len());
             let peak = frame.power[from..to]
                 .iter()
                 .copied()
                 .fold(-120.0f32, f32::max);
             *value = ((peak + 120.0) * 40.95).clamp(0.0, 4095.0) as u16;
         }
-        let mut encoded = encode_rta(
+        let dens_bytes = frame
+            .packet
+            .as_ref()
+            .map_or(0, |p| 4 + 4 + 4 + 4 + 8 + p.samples.len());
+        let trig_bytes = trigger_json.map_or(0, |j| 4 + 4 + j.len());
+        let mut encoded = encode_rta_with_capacity(
             version,
             &frame.freq,
             &frame.power,
@@ -1163,18 +1186,27 @@ impl DevState {
             4095,
             frame.geometry.start,
             frame.geometry.stop,
+            dens_bytes + trig_bytes,
         )
         .unwrap_or_default();
+        if encoded.is_empty() {
+            return encoded;
+        }
         if let Some(packet) = frame.packet {
-            if !encoded.is_empty() {
-                encoded[..4].copy_from_slice(b"RTA3");
-                encoded.extend_from_slice(b"DENS");
-                encoded.extend_from_slice(&(packet.samples.len() as u32).to_le_bytes());
-                encoded.extend_from_slice(&packet.scale.to_le_bytes());
-                encoded.extend_from_slice(&packet.offset.to_le_bytes());
-                encoded.extend_from_slice(&packet.sequence.to_le_bytes());
-                encoded.extend_from_slice(&packet.samples);
-            }
+            encoded[..4].copy_from_slice(b"RTA3");
+            encoded.extend_from_slice(b"DENS");
+            encoded.extend_from_slice(&(packet.samples.len() as u32).to_le_bytes());
+            encoded.extend_from_slice(&packet.scale.to_le_bytes());
+            encoded.extend_from_slice(&packet.offset.to_le_bytes());
+            encoded.extend_from_slice(&packet.sequence.to_le_bytes());
+            encoded.extend_from_slice(&packet.samples);
+        } else if trigger_json.is_some() {
+            encoded[..4].copy_from_slice(b"RTA2");
+        }
+        if let Some(trigger_json) = trigger_json {
+            encoded.extend_from_slice(b"TRIG");
+            encoded.extend_from_slice(&(trigger_json.len() as u32).to_le_bytes());
+            encoded.extend_from_slice(trigger_json);
         }
         encoded
     }
@@ -1247,19 +1279,23 @@ impl DevState {
                 self.swp.span = (hi - lo).clamp(1.0, fmax - fmin);
             }
             let (freq, powr) = self.fetch_sweep();
-            self.harm_scan_cnt += 1;
-            if self.harm_scan_cnt >= 8 {
-                self.harm_scan_cnt = 0;
-                self.harm_scan = false;
-                self.harm_seq.clear();
-                self.harm_n = 1;
-                self.harm_base = None;
+            if !powr.is_empty() {
+                self.harm_scan_cnt += 1;
+                if self.harm_scan_cnt >= 8 {
+                    self.harm_scan_cnt = 0;
+                    self.harm_scan = false;
+                    self.harm_seq.clear();
+                    self.harm_n = 1;
+                    self.harm_base = None;
+                }
             }
             let mut frames = Vec::new();
             if let Some(frame) = freq {
                 frames.push(frame);
             }
-            frames.push(powr);
+            if !powr.is_empty() {
+                frames.push(powr);
+            }
             return (frames, Vec::new());
         }
         let n = self.harm_n;
@@ -1308,7 +1344,9 @@ impl DevState {
         };
         self.harm_seq.push(row);
         self.harm_n += 1;
-        frames.push(powr);
+        if !powr.is_empty() {
+            frames.push(powr);
+        }
         (frames, Vec::new())
     }
 
@@ -1843,23 +1881,26 @@ impl DevState {
 
     /// Peak, its frequency and the 30th-percentile floor of one trace (NaN bins ignored).
     fn observe_peak(&mut self, power: &[f32], freq: Option<&[f64]>) {
-        let mut finite: Vec<(usize, f32)> = power
-            .iter()
-            .copied()
-            .enumerate()
-            .filter(|(_, v)| v.is_finite())
-            .collect();
+        let mut finite: Vec<f32> = Vec::with_capacity(power.len());
+        let mut peak = f32::NEG_INFINITY;
+        let mut peak_index = 0usize;
+        for (index, &v) in power.iter().enumerate() {
+            if v.is_finite() {
+                if v > peak {
+                    peak = v;
+                    peak_index = index;
+                }
+                finite.push(v);
+            }
+        }
         if finite.is_empty() {
             return;
         }
-        let (peak_index, peak) = *finite
-            .iter()
-            .max_by(|a, b| a.1.total_cmp(&b.1))
-            .expect("non-empty");
-        finite.sort_by(|a, b| a.1.total_cmp(&b.1));
+        let rank = (finite.len() - 1) * 3 / 10;
+        let (_, floor, _) = finite.select_nth_unstable_by(rank, |a, b| a.total_cmp(b));
         self.auto.spectrum_observation = self.auto.observation;
         self.auto.last_peak = Some(peak as f64);
-        self.auto.last_floor = Some(finite[(finite.len() - 1) * 3 / 10].1 as f64);
+        self.auto.last_floor = Some(*floor as f64);
         if let Some(freq) = freq {
             self.auto.last_peak_hz = Some(freq[peak_index]);
         }
@@ -1914,31 +1955,49 @@ impl DevState {
                     self.observe_peak(&frame.power, Some(&frame.freq));
                 }
                 let points = frame.freq.len();
-                let encode = |tag: &[u8; 4], values: &[u8]| -> Vec<u8> {
-                    let mut out = tag.to_vec();
-                    out.extend_from_slice(&(self.freq_version as u32).to_le_bytes());
-                    out.extend_from_slice(&(points as u32).to_le_bytes());
-                    out.extend_from_slice(&(self.sweep_ms as f32).to_le_bytes());
-                    out.extend_from_slice(values);
-                    out
-                };
-                let freq_bytes: Vec<u8> = frame
-                    .freq
-                    .iter()
-                    .flat_map(|value| value.to_le_bytes())
-                    .collect();
-                let power_bytes: Vec<u8> = frame
-                    .power
-                    .iter()
-                    .flat_map(|value| value.to_le_bytes())
-                    .collect();
-                let freq = encode(b"FREQ", &freq_bytes);
-                let powr = encode(b"POWR", &power_bytes);
-                if self.last_freq.as_deref() != Some(freq.as_slice()) {
+                let mut powr = Vec::with_capacity(16 + points * 4);
+                powr.extend_from_slice(b"POWR");
+                powr.extend_from_slice(&(self.freq_version as u32).to_le_bytes());
+                powr.extend_from_slice(&(points as u32).to_le_bytes());
+                powr.extend_from_slice(&(self.sweep_ms as f32).to_le_bytes());
+                append_f32_le(&mut powr, &frame.power);
+
+                let same_freq = self.last_freq.as_deref().is_some_and(|prev| {
+                    prev.len() == 16 + points * 8
+                        && prev[4..8] == (self.freq_version as u32).to_le_bytes()
+                        && prev[8..12] == (points as u32).to_le_bytes()
+                        && prev[12..16] == (self.sweep_ms as f32).to_le_bytes()
+                        && {
+                            #[cfg(target_endian = "little")]
+                            {
+                                let raw = unsafe {
+                                    std::slice::from_raw_parts(
+                                        frame.freq.as_ptr().cast::<u8>(),
+                                        points * 8,
+                                    )
+                                };
+                                &prev[16..] == raw
+                            }
+                            #[cfg(not(target_endian = "little"))]
+                            {
+                                prev[16..]
+                                    .chunks_exact(8)
+                                    .zip(frame.freq.iter())
+                                    .all(|(b, v)| b == v.to_le_bytes())
+                            }
+                        }
+                });
+                if same_freq {
+                    (None, powr)
+                } else {
+                    let mut freq = Vec::with_capacity(16 + points * 8);
+                    freq.extend_from_slice(b"FREQ");
+                    freq.extend_from_slice(&(self.freq_version as u32).to_le_bytes());
+                    freq.extend_from_slice(&(points as u32).to_le_bytes());
+                    freq.extend_from_slice(&(self.sweep_ms as f32).to_le_bytes());
+                    append_f64_le(&mut freq, &frame.freq);
                     self.last_freq = Some(freq.clone());
                     (Some(freq), powr)
-                } else {
-                    (None, powr)
                 }
             }
             Err(failure) => {
@@ -2887,7 +2946,7 @@ fn hardware_pan(
     let waterfall: Vec<u16> = (0..224)
         .map(|row| {
             let from = row * power.len() / 224;
-            let to = (row + 1) * power.len() / 224;
+            let to = ((row + 1) * power.len() / 224).max(from + 1).min(power.len());
             let peak = power[from..to].iter().copied().fold(-120.0f32, f32::max);
             ((peak + 120.0) * (4095.0 / 100.0)).clamp(0.0, 4095.0) as u16
         })
@@ -3288,6 +3347,10 @@ fn dispatch_inner(state: &mut DevState, cmd: &str, data: &Value) -> Result<bool,
                 state.rta_retry_at = None;
                 state.swp_retry_at = None;
                 state.status_warning = 0;
+                state.sweep_ms = 0.0;
+                state.sweep_ms_meas = 0.0;
+                state.sweep_timing_version = None;
+                state.refclk_ppm = 0.0;
                 if next == "server" && state.hardware_shim.is_some() {state.link_up = false;}
                 if next == "server" {
                     hardware_swp::owner_slot_free().map_err(device)?;
@@ -3523,17 +3586,16 @@ fn dispatch_inner(state: &mut DevState, cmd: &str, data: &Value) -> Result<bool,
         }
         "SET_RBW" => {
             if mode == "rta" {
-                state.rta_rbw_mode = if data["mode"] == "manual" {
-                    "manual"
-                } else {
-                    "auto"
+                if let Some(m) = data["mode"].as_str() {
+                    state.rta_rbw_mode = if m == "manual" { "manual" } else { "auto" }.into();
                 }
-                .into();
-                state.rta_rbw = if state.rta_rbw_mode == "manual" {
-                    num(data, "rbw").unwrap_or(0.0)
+                if state.rta_rbw_mode == "manual" {
+                    if let Some(rbw) = num(data, "rbw") {
+                        state.rta_rbw = rbw;
+                    }
                 } else {
-                    0.0
-                };
+                    state.rta_rbw = 0.0;
+                }
                 state.configure_rta().map_err(device)?;
                 return Ok(true);
             }
@@ -3548,12 +3610,16 @@ fn dispatch_inner(state: &mut DevState, cmd: &str, data: &Value) -> Result<bool,
         }
         "SET_VBW" => {
             if mode == "rta" {
-                state.rta_vbw_mode = data["mode"].as_str().unwrap_or("equal").into();
-                state.rta_vbw = if state.rta_vbw_mode == "manual" {
-                    num(data, "vbw").unwrap_or(0.0)
+                if let Some(m) = data["mode"].as_str() {
+                    state.rta_vbw_mode = m.into();
+                }
+                if state.rta_vbw_mode == "manual" {
+                    if let Some(vbw) = num(data, "vbw") {
+                        state.rta_vbw = vbw;
+                    }
                 } else {
-                    0.0
-                };
+                    state.rta_vbw = 0.0;
+                }
                 state.configure_rta().map_err(device)?;
                 return Ok(true);
             }
@@ -3944,8 +4010,12 @@ async fn publisher_loop(
                         Duration::from_millis(100)
                     }
                     "harmonic" => {
+                        let previous_version = state.freq_version;
                         let (frames, harm_msgs) = state.step_harm();
-                        display.extend(frames.into_iter().map(Bytes::from));
+                        if state.freq_version != previous_version {
+                            compute.display_version.store(state.freq_version, Ordering::Release);
+                        }
+                        display.extend(frames.into_iter().filter(|f| !f.is_empty()).map(Bytes::from));
                         msgs.extend(harm_msgs);
                         Duration::from_millis(20)
                     }
@@ -3954,7 +4024,10 @@ async fn publisher_loop(
                         Duration::from_millis(50)
                     }
                     "rta" => {
-                        display.push(state.step_rta().into());
+                        let frame = state.step_rta();
+                        if !frame.is_empty() {
+                            display.push(frame.into());
+                        }
                         if state.rta_completed_frame.is_some() { Duration::from_millis(200) }
                         else if state.hardware_shim.is_some() { Duration::from_millis(1) }
                         else { Duration::from_millis(10) }
@@ -4123,6 +4196,10 @@ async fn publisher_loop(
                 tagged
             };
             {
+                let serialized_msgs: Vec<axum::extract::ws::Utf8Bytes> =
+                    msgs.iter().map(|m| m.to_string().into()).collect();
+                let serialized_status: Option<(u64, axum::extract::ws::Utf8Bytes)> =
+                    status.as_ref().map(|(rev, val)| (*rev, val.to_string().into()));
                 let clients = app.clients.lock();
                 for client in clients.iter() {
                     if client.iq {
@@ -4143,7 +4220,11 @@ async fn publisher_loop(
                     }
                     if client.audio || client.decode {continue;}
                     for frame in &display {
-                        let version = (frame.starts_with(b"RTAF") || frame.starts_with(b"RTA2") || frame.starts_with(b"RTA3") || frame.starts_with(b"FREQ"))
+                        let version = (frame.starts_with(b"RTAF")
+                            || frame.starts_with(b"RTA2")
+                            || frame.starts_with(b"RTA3")
+                            || frame.starts_with(b"FREQ")
+                            || frame.starts_with(b"POWR"))
                             .then_some(display_version);
                         enqueue(client, Outbound {
                             epoch, message: Message::Binary(frame.clone()).into(),
@@ -4151,12 +4232,12 @@ async fn publisher_loop(
                             identity:None,
                         });
                     }
-                    for msg in &msgs {
-                        send_or_count(client, Message::Text(msg.to_string().into()), epoch);
+                    for msg in &serialized_msgs {
+                        send_or_count(client, Message::Text(msg.clone()), epoch);
                     }
-                    if let Some((revision, status)) = &status {
+                    if let Some((revision, status_text)) = &serialized_status {
                         enqueue(client, Outbound {
-                            epoch, message: Message::Text(status.to_string().into()).into(),
+                            epoch, message: Message::Text(status_text.clone()).into(),
                             status_revision: Some(*revision), display_version: None,
                             identity:None,
                         });

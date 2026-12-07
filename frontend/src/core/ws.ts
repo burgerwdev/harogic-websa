@@ -4,7 +4,7 @@ import { syncSelectValue } from '../ui/selectControl';
 import { requestRender, requestStreamRender, streamRenderInterval } from '../render/redraw';
 import { updateFreqUIInputs } from '../ui/freqInputs';
 import * as S from './store';
-import { decodeFrame } from './frames';
+import { decodeFrame, type FreqFrame } from './frames';
 import { t, hasKey } from './i18n';
 import { updateInfoBar } from '../render/infobar';
 import {
@@ -27,7 +27,7 @@ import {
 } from '../ui/controls';
 import { rejectSdrTuneRequest } from '../ui/sdrTuneRequest';
 import { observeCarrierSpectrum, resetCarrierEvidence } from '../dsp/carrierSnap';
-import { invalidateAllTraces } from '../dsp/traces';
+import { invalidateAllTraces, processTraces } from '../dsp/traces';
 import { syncAvgUI, showNormalizeClearedHint } from '../ui/traceOps';
 import { accumulateTrace } from '../dsp/accumulator';
 import { pushSpectrumRow } from '../render/waterfall';
@@ -35,7 +35,6 @@ import { sampleSwpWaterfall } from '../ui/panels/waterfall';
 import { onCommandSent, publishCommandReply, send, setWS } from './wsSend';
 import { premiumRefClockLabel, refreshRefClockHint } from './refclock';
 import { retrackMarkers } from './markerCommon';
-import { processTraces } from '../dsp/traces';
 import { confirmTriggerMetadata, noteFrameArrived, onTriggerReset, prepareTriggerFrame, resetTriggerConnection } from '../ui/triggerEvents';
 import { confirmTriggerFromStatus, rejectTriggerEdit, triggerMode } from '../ui/triggerState';
 import { evaluateSwpTrigger } from '../ui/swpTrigger';
@@ -45,18 +44,18 @@ import { confirmMeasurementSession, endMeasurementSessions } from '../meas/sessi
 import { plausibleSpectrum } from '../dsp/stats';
 import { advanceDensity, advancePacketDensity } from '../dsp/rtaDensity';
 import { alignToDisplayWindow, sameFrequencyGrid } from '../dsp/grid';
-import { displayRefDiverges, getDisplayRef, rawToDisplayRef, setDisplayRef, noteDisplayRefReport } from '../ui/displayRef';
+import { displayRefDiverges, getAbsoluteDisplayRef, getDisplayRef, rawToDisplayRef, resetDisplayRefMode, setDisplayRef, noteDisplayRefReport } from '../ui/displayRef';
 import { updateTrackingMarkers } from '../dsp/markerTracking';
 import { confirmRefLevel, refLevel } from '../ui/refState';
-import { maybeRequestSdrFit, noteSdrRefState, noteTraceObservation, requestSdrEntryFit, syncAutoScaleStatus }
+import { maybeRequestSdrFit, noteSdrRefState, noteTraceObservation, requestSdrEntryFit, resetAutoScaleState, syncAutoScaleStatus }
   from '../ui/refAutoScale';
-import { centerHz, spanHz, swpCenterHz } from '../ui/freqState';
+import { spanHz, swpCenterHz } from '../ui/freqState';
 import {
-  rbwMode, vbwMode, currentRBW, currentPoints, currentSpur,
+  rbwMode, vbwMode, currentPoints, currentSpur,
   frameDetector, traceAlign, pointsStrategy,
 } from '../ui/swpState';
 import { rtaAmpBins, rtaDensSource, rtaDensLayers, rtaHalflife, waterfallOn, wfPaused } from '../ui/waterfallState';
-import { displayOffset, displayUnit } from '../ui/displayState';
+import { displayOffset } from '../ui/displayState';
 import { getCapture, resetViewport, sameSpan, setCapture } from '../ui/spectrumViewport';
 import { confirmSdrChannelRegistry, confirmSdrReceiverError, failSdrReceiver, sdrIqStats } from '../sdr/iqStream';
 import { rejectAmpRequest, resetAmpIntents, syncAmpStatus } from '../ui/ampState';
@@ -68,7 +67,7 @@ import { acceptRtaAxisFrame, rejectRtaAxisTransition, resetRtaAxisTransition } f
 import { sdrCenterHz, sdrDecimate } from '../ui/sdrState';
 import { deviceMode } from '../ui/graphMode';
 import { rejectServerCommand, setServerConnection, syncServerStatus } from '../ui/serverMode';
-import { confirmAxisRef, previewCaptureWindow, rejectAxisRef, rejectSdrAxisWindow } from '../ui/axisDrag';
+import { confirmAxisRef, previewCaptureWindow, rejectAxisRef, rejectSdrAxisWindow, resetAxisPreview } from '../ui/axisDrag';
 
 function localizedError(msg: any): string {
   const code = String(msg?.code || '');
@@ -142,8 +141,14 @@ let ws: WebSocket | null = null;
 let reconnectTimer: number | null = null;
 let reconnectDelay = 1000;
 let statusVersion = -1;
+let confirmedModeKnown = false;
+let lastSwpFreqVersion = -1;
+let pendingSwpFreq: { frame: FreqFrame; waitFor: 'mode' | 'power' } | null = null;
+let swpHoldTraceDirty = false;
 let lastRtaProcess = 0;
 let rtaFrames = 0;
+let lastInfoPts = -1;
+let lastSdrWindowKey = '';
 let lastRtaInfoAt = 0;
 let sdrTransition: { center: number; decimate: number; version: number } | null = null;
 
@@ -176,8 +181,8 @@ function scheduleSpectrumWork(work: () => void, immediate = false, packetDensity
   const center = sdrCenterHz.get(), decimate = sdrDecimate.get(), version = S.configVersion;
   const guardedWork = () => {
     if (currentGraphMode() !== mode || S.viewMode !== view || deviceMode.get() !== owner) return;
-    if (mode === 'sdr' && (sdrCenterHz.get() !== center || sdrDecimate.get() !== decimate
-        || S.configVersion !== version)) return;
+    if (S.configVersion !== version) return;
+    if (mode === 'sdr' && (sdrCenterHz.get() !== center || sdrDecimate.get() !== decimate)) return;
     work();
   };
   // Preparing density/trace history at 30 Hz while painting at 10–15 Hz spends
@@ -266,12 +271,19 @@ export function connectWS() {
   setWS(ws);   // Key: all commands (send) go through the unified wsSend exit, must be initialized
   ws.binaryType = 'arraybuffer';
   ws.onopen = () => {
+    lastSdrWindowKey = '';
     cancelSpectrumWork();
     lastSpectrumDraw = -Infinity;
     statusVersion = -1;
+    confirmedModeKnown = false;
+    lastSwpFreqVersion = -1;
+    pendingSwpFreq = null;
+    swpHoldTraceDirty = false;
+    lastInfoPts = -1;
     if (firstConnect) { firstConnect = false; initialModeSync = true; }
     reconnectDelay = 1000;
     setServerConnection(true);
+    S.setFreqVersion(-1);
     S.setRtaData(null);
     S.setRtaDensity2d(null);
     resetRtaAxisTransition();
@@ -286,9 +298,19 @@ export function connectWS() {
     cancelSpectrumWork();
     endMeasurementSessions();
     S.setDeviceConnected(false);
+    S.setFreqVersion(-1);
+    S.setLastMeasKey('');
+    invalidateAllTraces();
+    lastSwpFreqVersion = -1;
+    pendingSwpFreq = null;
+    swpHoldTraceDirty = false;
     disconnectSdrSession();
     resetTriggerConnection();
     releaseGraphModePending();
+    resetDisplayRefMode();
+    resetAxisPreview();
+    resetAutoScaleState();
+    resetRtaAxisTransition();
     resetFrequencyEditors();
     resetResolutionEditors();
     resetSweepEditor();
@@ -359,10 +381,8 @@ export function connectWS() {
       updateInfoBar();
     }
     if (points < 2) return;
-    // SWP software capture holds the SWEPT display only: RTA and SDR arrive as RTAF frames
-    // with their own grids, and a hold left over from the swept mode must not freeze them.
-    if (S.swpHold && frame.kind !== 'rta') return;
     if (frame.kind === 'rta') {
+      if (confirmedModeKnown && !S.rtaMode) return;
       if (S.rtaData && frame.version < S.rtaData.ver) return;
       if (!acceptRtaAxisFrame(frame.version, frame.startHz, frame.stopHz)) return;
       const captureFrame = triggerMode() === 'rta' ? prepareTriggerFrame(frame.trigger) : 'continue';
@@ -373,15 +393,22 @@ export function connectWS() {
       const { version: ver, maxDensity, startHz, stopHz } = frame;
       const capFreq = frame.freq;
       const capSpec = frame.spec;
-      const wfRow = frame.wfRow;
       const pts = frame.points;
       // Keep native Hz and levels; uncovered display edges are left empty by the renderer.
-      const { freq, spec, shifted } = alignToDisplayWindow(capFreq, capSpec, startHz, stopHz);
+      const aligned = alignToDisplayWindow(capFreq, capSpec, startHz, stopHz);
+      const { shifted } = aligned;
       const previous = S.rtaData;
+      const sameGrid = !!previous && sameFrequencyGrid(previous.freq, aligned.freq);
+      // Copy retained views so a frozen trace can release the full DENS packet.
+      const freq = frame.packet
+        ? (sameGrid ? previous!.freq : new Float64Array(aligned.freq))
+        : aligned.freq;
+      const spec = frame.packet ? new Float32Array(aligned.spec) : aligned.spec;
+      const wfRow = frame.packet ? new Uint16Array(frame.wfRow) : frame.wfRow;
       const geometryChanged = !previous || previous.ver !== ver
         || Math.abs(startHz - previous.startHz) > 0.5
         || Math.abs(stopHz - previous.stopHz) > 0.5
-        || !sameFrequencyGrid(previous.freq, freq);
+        || !sameGrid;
       if (currentGraphMode() === 'sdr' && (sdrCenterHz.pending() || sdrDecimate.pending())) {
         const center = sdrCenterHz.get(), decimate = sdrDecimate.get();
         if (!sdrTransition || sdrTransition.center !== center || sdrTransition.decimate !== decimate) {
@@ -406,12 +433,18 @@ export function connectWS() {
         lastRtaProcess = performance.now();
         {
           // Debug/verification aid: the windows the renderer actually uses (e2e reads it).
-          const cvW = document.getElementById('spectrum');
-          if (cvW && (shifted || currentGraphMode() === 'sdr')) {
-            cvW.dataset.sdrWindow = JSON.stringify({
-              lo: startHz, hi: stopHz,
-              capLo: Number(capFreq[0]), capHi: Number(capFreq[pts - 1]), shifted,
-            });
+          if (shifted || currentGraphMode() === 'sdr') {
+            const capLo = Number(capFreq[0]), capHi = Number(capFreq[pts - 1]);
+            const winKey = `${startHz}|${stopHz}|${capLo}|${capHi}|${shifted}`;
+            if (winKey !== lastSdrWindowKey) {
+              lastSdrWindowKey = winKey;
+              const cvW = document.getElementById('spectrum');
+              if (cvW) {
+                cvW.dataset.sdrWindow = JSON.stringify({
+                  lo: startHz, hi: stopHz, capLo, capHi, shifted,
+                });
+              }
+            }
           }
         }
         const plausible = plausibleSpectrum(spec);
@@ -442,7 +475,7 @@ export function connectWS() {
         if (axisChanged || captureFrame === 'first') {
           if (!packetDensity) S.setRtaDensity2d(null);
           for (let ti = 0; ti < S.rtaDisplays.length; ti++) S.rtaDisplays[ti] = null;
-          for (let ti = 0; ti < S.rtaAvgN.length; ti++) { S.rtaAvgN[ti] = 0; S.rtaAvgSum[ti] = null; S.rtaDone[ti] = false; }
+          for (let ti = 0; ti < S.rtaAvgN.length; ti++) { S.rtaAvgN[ti] = 0; S.rtaAvgSum[ti] = null; S.rtaAvgBinCounts[ti] = null; S.rtaDone[ti] = false; }
           if (currentGraphMode() !== 'sdr' || !previous || captureFrame === 'first') S.resetWaterfall();
         }
         // The frame's display window is the capture the zoom feature navigates in (design
@@ -473,15 +506,21 @@ export function connectWS() {
           const shim = {
             id: ti + 1, mode: tr.mode, prevMode: tr.prevMode,
             raw: null, powers: S.rtaDisplays[ti], avgSum: S.rtaAvgSum[ti],
-            avgCount: S.rtaAvgN[ti], avgTarget: tr.avgTargetRta ?? 16, done: S.rtaDone[ti],
+            avgBinCounts: S.rtaAvgBinCounts[ti],
+            avgCount: S.rtaAvgN[ti], avgTarget: tr.avgTargetRta ?? 16,
+            avgDomain: tr.avgDomain ?? 'log', done: S.rtaDone[ti],
             reference: null, isNormalized: false,
           } as unknown as S.TraceState;
           accumulateTrace(shim, spec);
           S.rtaDisplays[ti] = shim.powers;
           S.rtaAvgSum[ti] = shim.avgSum;
+          S.rtaAvgBinCounts[ti] = shim.avgBinCounts ?? null;
           S.rtaAvgN[ti] = shim.avgCount;
           S.rtaDone[ti] = shim.done;
         });
+        if (S.traces[S.activeTraceIdx]?.mode === 'AVERAGE' && !(S.traces[S.activeTraceIdx]?.avgTargetRta)) {
+          syncAvgUI();
+        }
         // The trace-following density uses the selected, mode-processed trace; the live
         // source accumulates the frame exactly as received, before any Average/Max Hold.
         // Both store raw dBm: offset is a render transform and must also work with no new
@@ -506,8 +545,11 @@ export function connectWS() {
           // bitmap rows are often all-zero; derive waterfall row from the live trace
           pushSpectrumRow(spec, freq, startHz, stopHz, 100);
         }
-        const el = document.getElementById('info-pts');
-        if (el) el.innerText = String(pts);
+        if (pts !== lastInfoPts) {
+          lastInfoPts = pts;
+          const el = document.getElementById('info-pts');
+          if (el) el.textContent = String(pts);
+        }
         const captureComplete = triggerMode() === 'rta' && noteFrameArrived(frame.trigger);
         // Capture listeners synchronously paint the completed packet and its overlay.
         if (captureComplete) lastSpectrumDraw = performance.now();
@@ -517,41 +559,36 @@ export function connectWS() {
       return;
     }
     if (frame.kind === 'freq') {
-      if (frame.version !== S.freqVersion || !sameFrequencyGrid(S.freqArray, frame.freq)) {
-        cancelSpectrumWork();
-        lastSpectrumDraw = -Infinity;
+      if (frame.version < lastSwpFreqVersion || (pendingSwpFreq && frame.version < pendingSwpFreq.frame.version)) return;
+      if (confirmedModeKnown && S.rtaMode) {
+        if (frame.version > lastSwpFreqVersion) {
+          pendingSwpFreq = { frame, waitFor: 'mode' };
+        }
+        return;
       }
-      if (!sameFrequencyGrid(S.freqArray, frame.freq)) {
-        invalidateAllTraces();
-        S.setSwpPrev(null);
-        S.resetWaterfall();
+      if (S.swpHold || pendingSwpFreq?.waitFor === 'power') {
+        pendingSwpFreq = { frame, waitFor: 'power' };
+        if (!sameFrequencyGrid(S.freqArray, frame.freq)) swpHoldTraceDirty = true;
+        return;
       }
-      // SWP native bins are intercepted to the requested window. Retuning can
-      // align either endpoint to an adjacent bin without changing acquisition span.
-      const pendingCapture = previewCaptureWindow();
-      const previousCapture = getCapture();
-      const previousGrid = S.freqArray;
-      S.setFreqArray(frame.freq);
-      S.setFreqVersion(frame.version);
-      if (frame.freq.length > 1) {
-        const next = { lo: frame.freq[0], hi: frame.freq[frame.freq.length - 1] };
-        const edgeStep = Math.max(
-          frame.freq[1] - next.lo, next.hi - frame.freq[frame.freq.length - 2],
-          previousGrid && previousGrid.length > 1 ? previousGrid[1] - previousGrid[0] : 0,
-          previousGrid && previousGrid.length > 1
-            ? previousGrid[previousGrid.length - 1] - previousGrid[previousGrid.length - 2] : 0);
-        const tolerance = Math.max(0.5, 2 * edgeStep);
-        const settlingPan = pendingCapture && previousCapture && sameSpan(pendingCapture, previousCapture)
-          && Math.abs(next.lo - pendingCapture.lo) <= tolerance
-          && Math.abs(next.hi - pendingCapture.hi) <= tolerance;
-        setCapture(next, settlingPan ? tolerance : undefined);
-      }
-      const el = document.getElementById('info-pts');
-      if (el) el.innerText = String(points);
-      retrackMarkers();
+      applySwpFreqFrame(frame);
     } else if (frame.kind === 'powr') {
-      if (frame.version !== S.freqVersion) return;
+      if (confirmedModeKnown && S.rtaMode) return;
+      if (S.swpHold) return;
+      if (pendingSwpFreq?.waitFor === 'power') {
+        const axis = pendingSwpFreq.frame;
+        if (frame.version !== axis.version || points !== axis.points) return;
+        pendingSwpFreq = null;
+        applySwpFreqFrame(axis);
+      }
+      if (frame.version !== S.freqVersion || points !== S.freqArray?.length) return;
+      if (swpHoldTraceDirty) {
+        resetSwpAcquisition();
+      }
       processTraces(frame.power);
+      if (S.traces[S.activeTraceIdx]?.mode === 'AVERAGE' && !(S.traces[S.activeTraceIdx]?.avgTarget)) {
+        syncAvgUI();
+      }
       const canvas = document.getElementById('spectrum');
       if (canvas) canvas.dataset.swpFrames = String(Number(canvas.dataset.swpFrames ?? 0) + 1);
       sampleSwpWaterfall(frame.power, S.freqArray);
@@ -565,6 +602,51 @@ export function connectWS() {
   };
 }
 
+function resetSwpAcquisition() {
+  const hadNormalization = S.traces.some(trace => trace.isNormalized && trace.reference);
+  swpHoldTraceDirty = false;
+  invalidateAllTraces();
+  S.setSwpPrev(null);
+  S.resetWaterfall();
+  if (hadNormalization) showNormalizeClearedHint();
+}
+
+function applySwpFreqFrame({ version, freq, points }: FreqFrame) {
+  if (S.freqVersion >= 0 && version < S.freqVersion) return;
+  lastSwpFreqVersion = Math.max(lastSwpFreqVersion, version);
+  const changedGrid = !sameFrequencyGrid(S.freqArray, freq);
+  if (version !== S.freqVersion || changedGrid) {
+    cancelSpectrumWork();
+    lastSpectrumDraw = -Infinity;
+  }
+  if (changedGrid) resetSwpAcquisition();
+  // The device can round a retuned window's endpoints to adjacent frequency bins.
+  const pendingCapture = previewCaptureWindow();
+  const previousCapture = getCapture();
+  const previousGrid = S.freqArray;
+  S.setFreqArray(freq);
+  S.setFreqVersion(version);
+  if (freq.length > 1) {
+    const next = { lo: freq[0], hi: freq[freq.length - 1] };
+    const edgeStep = Math.max(
+      freq[1] - next.lo, next.hi - freq[freq.length - 2],
+      previousGrid && previousGrid.length > 1 ? previousGrid[1] - previousGrid[0] : 0,
+      previousGrid && previousGrid.length > 1
+        ? previousGrid[previousGrid.length - 1] - previousGrid[previousGrid.length - 2] : 0);
+    const tolerance = Math.max(0.5, 2 * edgeStep);
+    const settlingPan = pendingCapture && previousCapture && sameSpan(pendingCapture, previousCapture)
+      && Math.abs(next.lo - pendingCapture.lo) <= tolerance
+      && Math.abs(next.hi - pendingCapture.hi) <= tolerance;
+    setCapture(next, settlingPan ? tolerance : undefined);
+  }
+  if (points !== lastInfoPts) {
+    lastInfoPts = points;
+    const el = document.getElementById('info-pts');
+    if (el) el.textContent = String(points);
+  }
+  retrackMarkers();
+}
+
 export function updateStatus(s: any) {
   if (!s || !s.req || !s.actual) return;
   confirmCommandRecovery(s);
@@ -576,6 +658,7 @@ export function updateStatus(s: any) {
     return;
   }
   if (Number.isFinite(version)) statusVersion = Math.max(statusVersion, version);
+  confirmedModeKnown = true;
   let restoreMode: string | null = null;
   if (initialModeSync && s.mode !== 'server') {
     try { restoreMode = localStorage.getItem('web-sa-mode'); } catch { /* Optional browser preference. */ }
@@ -585,7 +668,8 @@ export function updateStatus(s: any) {
   const shouldRestoreMode = initialModeSync && s.mode !== 'server'
     && s.sdr?.receiver_api !== 'multichannel-draft-v1';
   initialModeSync = false;
-  if (s.connected === false || s.mode !== deviceMode.get()) cancelSpectrumWork();
+  const modeChanged = s.mode !== deviceMode.get();
+  if (s.connected === false || modeChanged) cancelSpectrumWork();
   document.body.dataset.deviceMode = String(s.mode);
   syncPresetStatus(s.response_to, s.request_id);
   S.setDeviceConnected(s.connected === true);
@@ -599,6 +683,14 @@ export function updateStatus(s: any) {
   acceptScanStatus(s);
   const nativeSdr = s.mode === 'sdr' && s.sdr?.receiver_api === 'multichannel-draft-v1';
   syncGraphModeStatus(s.mode, nativeSdr);
+  if (s.connected === false || (s.mode !== 'std' && (modeChanged || s.response_to === 'SET_MODE'))) {
+    pendingSwpFreq = null;
+    swpHoldTraceDirty = false;
+  } else if (s.mode === 'std' && !S.rtaMode && pendingSwpFreq?.waitFor === 'mode') {
+    const queued = pendingSwpFreq.frame;
+    pendingSwpFreq = null;
+    applySwpFreqFrame(queued);
+  }
   // Adopting an existing native receiver set skips the legacy SET_MODE/SET_SDR
   // replay. Its display still needs the one-time, display-only entry fit.
   if (!nativeSdr || s.connected !== true) nativeSdrDisplayReady = false;
@@ -657,14 +749,42 @@ export function updateStatus(s: any) {
   syncSwpSpanStep(Number(s.req.swp?.span) || spanHz.get());
 
   // Internal harmonic retunes do not change the display window or invalidate its trace.
+  // The first SWP sweep fills in STATUS.actual without sending another FREQ frame.
   const harmonicMeasuring = S.measOn && S.viewMode === 'harm';
-  const measKey = `${centerHz.get()}|${spanHz.get()}|${currentPoints.get()}|${currentRBW.get()}|${rbwMode.get()}|${s.window}`;
+  const confirmedSwp = s.req?.swp ?? {};
+  const isSwp = s.mode === 'std';
+  const measKey = [
+    s.mode,
+    isSwp ? (confirmedSwp.center ?? s.center) : s.center,
+    isSwp ? (confirmedSwp.span ?? s.span) : s.span,
+    isSwp ? (confirmedSwp.points ?? s.points) : (s.points ?? confirmedSwp.points),
+    isSwp ? (confirmedSwp.rbw ?? s.rbw) : (s.rbw ?? confirmedSwp.rbw),
+    isSwp ? (confirmedSwp.rbw_mode ?? s.rbw_mode) : (s.rbw_mode ?? confirmedSwp.rbw_mode),
+    isSwp ? (confirmedSwp.vbw ?? s.vbw) : (s.vbw ?? confirmedSwp.vbw),
+    isSwp ? (confirmedSwp.vbw_mode ?? s.vbw_mode) : (s.vbw_mode ?? confirmedSwp.vbw_mode),
+    isSwp ? (confirmedSwp.window ?? s.window) : (s.window ?? confirmedSwp.window),
+    isSwp ? (confirmedSwp.detector ?? s.detector) : (s.detector ?? confirmedSwp.detector),
+    isSwp ? (confirmedSwp.spur ?? s.spur) : (s.spur ?? confirmedSwp.spur),
+    isSwp ? (confirmedSwp.frame_detector ?? s.frame_detector) : (s.frame_detector ?? confirmedSwp.frame_detector),
+    isSwp ? (confirmedSwp.trace_align ?? s.trace_align) : (s.trace_align ?? confirmedSwp.trace_align),
+    isSwp ? (confirmedSwp.points_strategy ?? s.points_strategy) : (s.points_strategy ?? confirmedSwp.points_strategy),
+  ].join('|');
   if (measKey !== S.lastMeasKey) {
     S.setLastMeasKey(measKey);
     if (!harmonicMeasuring) {
-      const hadNormalization = S.traces.some(trace => trace.isNormalized && trace.reference);
-      invalidateAllTraces();
-      if (hadNormalization) showNormalizeClearedHint();
+      if (S.swpHold) {
+        swpHoldTraceDirty = true;
+      } else if (pendingSwpFreq?.waitFor === 'power') {
+        swpHoldTraceDirty = true;
+        S.setSwpPrev(null);
+        S.resetWaterfall();
+      } else if (swpHoldTraceDirty) {
+        resetSwpAcquisition();
+      } else {
+        const hadNormalization = S.traces.some(trace => trace.isNormalized && trace.reference);
+        invalidateAllTraces();
+        if (hadNormalization) showNormalizeClearedHint();
+      }
     }
   }
   if (s.mode === 'sdr') {
@@ -673,14 +793,14 @@ export function updateStatus(s: any) {
   // SDR owns two refs (its IQS level and the client's display scale): this brings the display onto
   // the level the SDR itself stores, once per entry, and tells the entry fit whether to run at all.
   noteSdrRefState(s.sdr);
-  if (displayUnit.get() !== 'dB') setDisplayRef('mode', rawToDisplayRef(refLevel.get()));
+  setDisplayRef('mode', rawToDisplayRef(refLevel.get()));
   if (s.mode === 'sdr') confirmAxisRef(s.sdr?.ref);
   else if (s.response_to === 'SET_REF') confirmAxisRef(storedRef);
   syncScaleButtons();
 
   const frequencyCommitted = s.response_to === 'SET_FREQ' || s.response_to === 'SET_RTA';
   updateFreqUIInputs(frequencyCommitted);
-  const cur = displayUnit.get() === 'dB' ? rawToDisplayRef(refLevel.get()) : getDisplayRef();
+  const cur = getAbsoluteDisplayRef();
   const refText = Number.isInteger(cur) ? cur.toFixed(0) : cur.toFixed(1);
   // The editor holds compensated dBm even when readouts use another amplitude unit.
   // Relative display mode changes the rendered axis, not this absolute reference editor.

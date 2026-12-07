@@ -761,13 +761,10 @@ struct San90RtaDevice {
     bool packet_continuity = true;
     uint64_t packet_serial = 0;
     std::vector<uint8_t> trace;
-    std::vector<uint16_t> bitmap;
     std::vector<float> capture_power;
+    std::vector<double> freq_cache;
 };
 
-// This is a host-buffer budget, not a device capability. Include all three
-// arrays and retained capacities; a profile change may exchange a large trace
-// for a large density bitmap. Widen SDK counts before adding vendor headroom.
 static int san90_rta_prepare_buffers(San90RtaDevice* state, bool accumulate) {
     const auto& info = state->info;
     const uint64_t width = info.FrameWidth;
@@ -778,28 +775,22 @@ static int san90_rta_prepare_buffers(San90RtaDevice* state, bool accumulate) {
         !std::isfinite(info.StopFrequency_Hz) || !std::isfinite(span) || span <= 0.0)
         return -102;
     const uint64_t trace = static_cast<uint64_t>(std::max(info.PacketValidPoints, info.PacketSamplePoints)) + 4096;
-    const uint64_t bitmap = width * height + 65536;
     const uint64_t capture = accumulate ? width : 0;
     constexpr uint64_t budget = 64u * 1024u * 1024u;
-    if (trace + bitmap * sizeof(uint16_t) + capture * sizeof(float) > budget)
-        return -102;
-    const uint64_t retained = std::max<uint64_t>(trace, state->trace.capacity())
-        + std::max<uint64_t>(bitmap, state->bitmap.capacity()) * sizeof(uint16_t)
-        + std::max<uint64_t>(capture, state->capture_power.capacity()) * sizeof(float);
-    if (retained > budget) {
-        std::vector<uint8_t>().swap(state->trace);
-        std::vector<uint16_t>().swap(state->bitmap);
-        std::vector<float>().swap(state->capture_power);
-    }
-    // vector::assign may allocate before freeing its old storage. Release each
-    // growing buffer first so replacement also obeys the peak live-byte budget.
-    if (state->trace.capacity() < trace) std::vector<uint8_t>().swap(state->trace);
-    if (state->bitmap.capacity() < bitmap) std::vector<uint16_t>().swap(state->bitmap);
-    if (state->capture_power.capacity() < capture) std::vector<float>().swap(state->capture_power);
+    if (trace + width * sizeof(double) + capture * sizeof(float) > budget) return -102;
+
+    // Release differently sized arrays first so their replacements also fit the live-byte limit.
+    if (state->trace.capacity() != trace) std::vector<uint8_t>().swap(state->trace);
+    if (state->freq_cache.capacity() != width) std::vector<double>().swap(state->freq_cache);
+    if (state->capture_power.capacity() != capture) std::vector<float>().swap(state->capture_power);
     try {
         state->trace.assign(static_cast<size_t>(trace), 0);
-        state->bitmap.assign(static_cast<size_t>(bitmap), 0);
         state->capture_power.assign(static_cast<size_t>(capture), -1.0e30f);
+        state->freq_cache.resize(static_cast<size_t>(width));
+        const double step = span / static_cast<double>(width);
+        for (uint64_t i = 0; i < width; ++i) {
+            state->freq_cache[static_cast<size_t>(i)] = info.StartFrequency_Hz + static_cast<double>(i) * step;
+        }
     } catch (const std::bad_alloc&) {
         // Return through reconfig_v2 so it can attempt its normal rollback.
         return -101;
@@ -872,15 +863,15 @@ extern "C" int san90_rta_next_v1(San90RtaDevice* state, double* freq, float* pow
     SAN90_DISPATCH(state, san90_rta_next_v1(state, freq, power, capacity, points));
     if (!san90_session.usable()) return -8;
     if (!state || !freq || !power || !points || capacity < state->info.FrameWidth) return -100;
-    int status = RTA_GetRealTimeSpectrum(&state->handle, state->trace.data(), state->bitmap.data(),
-                                         &state->plot, &state->trigger, &state->aux);
+    int status = RTA_GetRealTimeSpectrum_Raw(&state->handle, state->trace.data(),
+                                             &state->plot, &state->trigger, &state->aux);
     if (status) return status;
     const uint32_t width = state->info.FrameWidth;
-    const double start = state->info.StartFrequency_Hz;
-    const double stop = state->info.StopFrequency_Hz;
+    std::memcpy(freq, state->freq_cache.data(), static_cast<size_t>(width) * sizeof(double));
+    const float scale = state->plot.ScaleTodBm;
+    const float offset = state->plot.OffsetTodBm;
     for (uint32_t i = 0; i < width; ++i) {
-        freq[i] = start + static_cast<double>(i) * (stop - start) / width;
-        power[i] = static_cast<float>(state->trace[i]) * state->plot.ScaleTodBm + state->plot.OffsetTodBm;
+        power[i] = static_cast<float>(state->trace[i]) * scale + offset;
     }
     *points = width;
     return 0;
@@ -1061,14 +1052,13 @@ extern "C" int san90_rta_trigger_actual_v1(San90RtaDevice* state,
     return 0;
 }
 
-extern "C" int san90_rta_next_v2(San90RtaDevice* state, double* freq, float* power,
-                                  uint32_t capacity, uint32_t* points) {
-    SAN90_DISPATCH(state, san90_rta_next_v2(state, freq, power, capacity, points));
+static int san90_rta_acquire_locked(San90RtaDevice* state, double* freq, float* power,
+                                    uint32_t capacity, uint32_t* points) {
     if (!san90_session.usable()) return -8;
     if (!state || !freq || !power || !points || capacity < state->info.FrameWidth) return -100;
     if (!state->actual.valid) return -102;
-    const int status = RTA_GetRealTimeSpectrum(&state->handle, state->trace.data(),
-        state->bitmap.data(), &state->plot, &state->trigger, &state->aux);
+    const int status = RTA_GetRealTimeSpectrum_Raw(&state->handle, state->trace.data(),
+        &state->plot, &state->trigger, &state->aux);
     state->actual.last_sdk_status = status;
     // These vendor warnings are carried by a data packet, unlike bus timeout/download.
     const bool has_data = status == 0 || status == -12 || (status <= -14 && status >= -19) ||
@@ -1080,25 +1070,27 @@ extern "C" int san90_rta_next_v2(San90RtaDevice* state, double* freq, float* pow
         return status;
     }
     const uint32_t width = state->info.FrameWidth;
+    const uint32_t traces = std::min(state->info.PacketFrame, state->info.PacketValidPoints / width);
+    const float scale = state->plot.ScaleTodBm;
+    const float offset = state->plot.OffsetTodBm;
+    const bool accum_level = state->configured.TriggerMode == FixedPoints && !state->configured.EnableReTrigger &&
+        state->configured.TriggerSource == Level && state->packet_continuity &&
+        state->actual.packet_index < state->actual.packet_count;
+    std::memcpy(freq, state->freq_cache.data(), static_cast<size_t>(width) * sizeof(double));
     for (uint32_t i = 0; i < width; ++i) {
-        freq[i] = state->info.StartFrequency_Hz + static_cast<double>(i) *
-            (state->info.StopFrequency_Hz - state->info.StartFrequency_Hz) / width;
         // A packet contains PacketFrame traces. Preserve activity across the whole
         // acquired packet rather than silently displaying only its first trace.
-        float peak = static_cast<float>(state->trace[i]) * state->plot.ScaleTodBm + state->plot.OffsetTodBm;
-        const uint32_t traces = std::min(state->info.PacketFrame, state->info.PacketValidPoints / width);
+        uint8_t max_raw = state->trace[i];
         for (uint32_t trace = 1; trace < traces; ++trace) {
-            const float sample = static_cast<float>(state->trace[static_cast<size_t>(trace) * width + i]) *
-                state->plot.ScaleTodBm + state->plot.OffsetTodBm;
-            peak = std::max(peak, sample);
+            const uint8_t sample = state->trace[static_cast<size_t>(trace) * width + i];
+            if (sample > max_raw) max_raw = sample;
+        }
+        float peak = static_cast<float>(max_raw) * scale + offset;
+        if (accum_level) {
+            state->capture_power[i] = std::max(state->capture_power[i], peak);
+            peak = state->capture_power[i];
         }
         power[i] = peak;
-        if (state->configured.TriggerMode == FixedPoints && !state->configured.EnableReTrigger &&
-            state->configured.TriggerSource == Level && state->packet_continuity &&
-            state->actual.packet_index < state->actual.packet_count) {
-            state->capture_power[i] = std::max(state->capture_power[i], power[i]);
-            power[i] = state->capture_power[i];
-        }
     }
     *points = width;
     ++state->packet_serial;
@@ -1116,6 +1108,12 @@ extern "C" int san90_rta_next_v2(San90RtaDevice* state, double* freq, float* pow
     return 0;
 }
 
+extern "C" int san90_rta_next_v2(San90RtaDevice* state, double* freq, float* power,
+                                  uint32_t capacity, uint32_t* points) {
+    SAN90_DISPATCH(state, san90_rta_next_v2(state, freq, power, capacity, points));
+    return san90_rta_acquire_locked(state, freq, power, capacity, points);
+}
+
 struct San90RtaPacket {
     uint32_t length;
     float scale;
@@ -1123,22 +1121,50 @@ struct San90RtaPacket {
     uint64_t sequence;
 };
 
-// All acquired spectra, byte-quantized by the FPGA. A null buffer queries capacity.
-extern "C" int san90_rta_packet_v1(San90RtaDevice* state, uint8_t* samples,
-                                   uint32_t capacity, San90RtaPacket* packet) {
-    SAN90_DISPATCH(state, san90_rta_packet_v1(state, samples, capacity, packet));
+static int san90_rta_describe_packet(const San90RtaDevice* state, San90RtaPacket* packet) {
     if (!state || !packet || !state->packet_serial) return -100;
     const uint32_t traces = std::min(state->info.PacketFrame,
         state->info.PacketValidPoints / state->info.FrameWidth);
     const uint64_t length = static_cast<uint64_t>(traces) * state->info.FrameWidth;
     if (!length || length > 16u * 1024u * 1024u ||
         !std::isfinite(state->plot.ScaleTodBm) || state->plot.ScaleTodBm <= 0 ||
-        !std::isfinite(state->plot.OffsetTodBm)) return -102;
+        !std::isfinite(state->plot.OffsetTodBm)) {
+        *packet = {};
+        return -102;
+    }
     *packet = {static_cast<uint32_t>(length), state->plot.ScaleTodBm,
         state->plot.OffsetTodBm, state->packet_serial};
-    if (!samples) return 0;
-    if (capacity < length) return -100;
-    std::memcpy(samples, state->trace.data(), static_cast<size_t>(length));
+    return 0;
+}
+
+// A completed acquisition sets *points even if its packet metadata fails validation.
+// A short packet buffer returns the required length; packet_v1 can copy the same acquisition.
+extern "C" int san90_rta_next_v3(San90RtaDevice* state, double* freq, float* power,
+                                  uint32_t capacity, uint32_t* points,
+                                  San90RtaTriggerActual* trigger_actual,
+                                  uint8_t* packet_samples, uint32_t packet_capacity,
+                                  San90RtaPacket* packet) {
+    if (points) *points = 0;
+    SAN90_DISPATCH(state, san90_rta_next_v3(state, freq, power, capacity, points,
+        trigger_actual, packet_samples, packet_capacity, packet));
+    const int status = san90_rta_acquire_locked(state, freq, power, capacity, points);
+    if (status) return status;
+    if (trigger_actual) *trigger_actual = state->actual;
+    if (!packet) return 0;
+    const int packet_status = san90_rta_describe_packet(state, packet);
+    if (!packet_status && packet_samples && packet_capacity >= packet->length)
+        std::memcpy(packet_samples, state->trace.data(), packet->length);
+    return packet_status;
+}
+
+// All acquired spectra, byte-quantized by the FPGA. A null buffer queries capacity.
+extern "C" int san90_rta_packet_v1(San90RtaDevice* state, uint8_t* samples,
+                                   uint32_t capacity, San90RtaPacket* packet) {
+    SAN90_DISPATCH(state, san90_rta_packet_v1(state, samples, capacity, packet));
+    const int status = san90_rta_describe_packet(state, packet);
+    if (status || !samples) return status;
+    if (capacity < packet->length) return -100;
+    std::memcpy(samples, state->trace.data(), packet->length);
     return 0;
 }
 
@@ -1162,6 +1188,7 @@ extern "C" int san90_rta_reconfig_v2(San90RtaDevice* state, const San90RtaReques
     state->configured = previous;
     state->actual = previous_actual;
     if (!restored) ++state->actual.generation;
+    state->actual.packet_count = !restored && previous.TriggerMode == FixedPoints ? state->info.PacketCount : 0;
     state->actual.packet_index = 0;
     state->actual.complete = -1;
     state->actual.last_sdk_status = status;
@@ -1382,7 +1409,7 @@ extern "C" int san90_swp_next_v2(San90SwpDevice* state, double* freq, float* pow
     }
     if (n < 2) return -109;
     *points = n;
-    *refclk_ppm = state->aux.RefClkFreqOffset;
+    *refclk_ppm = std::isfinite(state->aux.RefClkFreqOffset) ? state->aux.RefClkFreqOffset : 0.0;
     return status;
 }
 

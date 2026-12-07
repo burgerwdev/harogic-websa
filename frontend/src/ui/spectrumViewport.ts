@@ -37,7 +37,7 @@ export const zoomEnabled = createParam<boolean>('zoom.enabled', {
 export type LevelWindow = { top: number; bottom: number };
 let levelView: LevelWindow | null = null;
 
-/** Display-only raw dBm bounds; independent of reference and receiver settings. */
+/** Zoom bounds in the active trace's native units, raw dBm or calibrated dB. */
 export function getLevelView(): LevelWindow | null { return levelView; }
 
 export function setLevelView(top: number, bottom: number): boolean {
@@ -64,21 +64,41 @@ export function isValidWindow(w: FreqWindow | null | undefined): w is FreqWindow
 	return !!w && Number.isFinite(w.lo) && Number.isFinite(w.hi) && w.hi > w.lo;
 }
 
+const stepCache = new WeakMap<object, number | null>();
+
 /**
  * Median positive step of an (increasing) frequency array: the sample spacing the min-span
- * rule is derived from. The median ignores the SDR rebin gaps at the edges; null when the
- * array is too small/degenerate.
+ * rule is derived from. The cache assumes frequency arrays are immutable.
  */
 export function sampleStepHz(freq: ArrayLike<number> | null | undefined): number | null {
 	if (!freq || freq.length < 2) return null;
-	const steps: number[] = [];
-	for (let i = 1; i < freq.length; i++) {
-		const d = freq[i] - freq[i - 1];
-		if (Number.isFinite(d) && d > 0) steps.push(d);
+	if (typeof freq === 'object' && stepCache.has(freq)) return stepCache.get(freq) ?? null;
+	const n = freq.length;
+	const span = freq[n - 1] - freq[0];
+	const avgStep = span / (n - 1);
+	let result: number | null = null;
+	if (Number.isFinite(avgStep) && avgStep > 0) {
+		const tol = Math.max(1e-6, Math.abs(avgStep) * 1e-4);
+		let uniform = true;
+		for (let i = 1; i < n; i++) {
+			const d = freq[i] - freq[i - 1];
+			if (!Number.isFinite(d) || Math.abs(d - avgStep) > tol) { uniform = false; break; }
+		}
+		if (uniform) result = avgStep;
 	}
-	if (!steps.length) return null;
-	steps.sort((a, b) => a - b);
-	return steps[steps.length >> 1];
+	if (result === null) {
+		const steps: number[] = [];
+		for (let i = 1; i < n; i++) {
+			const d = freq[i] - freq[i - 1];
+			if (Number.isFinite(d) && d > 0) steps.push(d);
+		}
+		if (steps.length) {
+			steps.sort((a, b) => a - b);
+			result = steps[steps.length >> 1];
+		}
+	}
+	if (typeof freq === 'object') stepCache.set(freq, result);
+	return result;
 }
 
 /** Minimum view width: two sample steps (≥ 3 real samples), so zoom always shows real data. */
@@ -181,12 +201,19 @@ export function plotXToFreq(x: number, view: FreqWindow, rect: { x: number; w: n
 /** Real samples inside the view (the sample-count hint; null when there is no axis yet). */
 export function samplesInView(freq: ArrayLike<number> | null | undefined, view: FreqWindow): number | null {
 	if (!freq || freq.length < 2) return null;
-	let n = 0;
-	for (let i = 0; i < freq.length; i++) {
-		const f = freq[i];
-		if (f >= view.lo && f <= view.hi) n++;
+	const n = freq.length;
+	let lo = 0, hi = n;
+	while (lo < hi) {
+		const mid = (lo + hi) >>> 1;
+		if (freq[mid] < view.lo) lo = mid + 1; else hi = mid;
 	}
-	return n;
+	const first = lo;
+	lo = first; hi = n;
+	while (lo < hi) {
+		const mid = (lo + hi) >>> 1;
+		if (freq[mid] <= view.hi) lo = mid + 1; else hi = mid;
+	}
+	return lo - first;
 }
 
 /**

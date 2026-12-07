@@ -325,6 +325,25 @@ describe('spectrum arrival cadence', () => {
     expect(draws[1].at).toBeGreaterThanOrEqual(300);
   });
 
+  it('counts acquired FFTs while the displayed trace is settling and during bursts', async () => {
+    const { S } = await load('rta');
+    const settings = await import('../ui/waterfallState');
+    settings.rtaDensSource.set('live');
+    settings.rtaHalflife.set(2);
+    rta(-90, 1, 0, undefined, false, { value: 60, sequence: 1n });
+    for (let sequence = 2n; sequence <= 26n; sequence++) {
+      vi.advanceTimersByTime(60);
+      rta(-10, 1, 0, undefined, true, { value: 220, sequence });
+    }
+    expect(S.badData).toBe(true);
+    expect(S.rtaData.spec[16]).toBe(-10);
+    expect(S.rtaDensity2d?.spectra).toBe(52);
+    for (let sequence = 27n; sequence <= 51n; sequence++) {
+      rta(-90, 1, 0, undefined, false, { value: 60, sequence });
+    }
+    expect(S.rtaDensity2d?.spectra).toBe(102);
+  });
+
   it.each([
     ['rta', 'mode'], ['rta', 'disconnect'], ['rta', 'retune'],
     ['sdr', 'mode'], ['sdr', 'disconnect'], ['sdr', 'retune'],

@@ -1,31 +1,10 @@
-/**
- * Display reference level - the top line of the graticule.
- *
- * Display-reference writes have explicit owners and follow the same acknowledgement,
- * supersession, timeout and divergence rules as the mode handshake (see ui/graphMode.ts):
- *
- *   owners:
- *     auto   - the SDR client-side auto-scale
- *     user   - the Ref Set button / arrows (an explicit takeover, acknowledged by the device)
- *     sdr    - restore the SDR display scale once on entry, without a hardware write
- *     mode   - display defaults (normalise sets 0, un-normalise restores the level)
- *     preset - global reset
- *
- *   1. matching report - the clamped raw hardware request acknowledges the local display target.
- *   2. supersede        - a newer hardware request replaces the previous one and its timeout.
- *   3. timeout notify   - an unconfirmed request restores the previous display and reports timeout.
- *   4. divergence shown - `displayRefDiverges()` exposes requested-vs-reported for the UI.
- *
- * In SDR the session owns the scale even with auto-scale off. Background 'mode' writes
- * cannot replace it; an explicit 'preset' resets both display and device reference.
- */
 import { createParam } from '../core/params';
 import { currentGraphMode } from './graphMode';
-import { displayOffset } from './displayState';
+import { displayOffset, displayUnit } from './displayState';
 import { dbPerDiv, totalDivs } from '../core/store';
 import { clearLevelView, getLevelView, setLevelView, zoomEnabled } from './spectrumViewport';
 
-export type DisplayRefSource = 'auto' | 'user' | 'sdr' | 'mode' | 'normalize' | 'preset';
+export type DisplayRefSource = 'auto' | 'user' | 'sdr' | 'mode' | 'preset';
 
 /** How long a user Ref request may stay unacknowledged before we say so. */
 export const DISPLAY_REF_TTL_MS = 5000;
@@ -36,6 +15,10 @@ const value = createParam<number>('display.ref', {
 	scope: 'display',
 	authoritative: true,
 	equals: (a, b) => Math.abs(a - b) < 0.05,
+});
+
+const relativeTop = createParam<number>('display.relativeTop', {
+	fallback: 0, scope: 'display', authoritative: true,
 });
 
 /** Last confirmed hardware request, independently of the IQS effective Ref. */
@@ -60,23 +43,36 @@ export function setDisplayRefShiftHandler(fn: DisplayRefShiftHandler | null): vo
 }
 
 export function getDisplayRef(): number {
+	return displayUnit.get() === 'dB' ? relativeTop.get() : value.get();
+}
+
+export function getAbsoluteDisplayRef(): number {
 	return value.get();
 }
 
-/** Zoom bounds are a separate raw-dBm viewport; receiver Ref and its ACK owner stay intact. */
+export function setRelativeDisplayRef(top: number): void {
+	clearLevelView();
+	relativeTop.set(top);
+}
+
+/** Absolute samples need external compensation before projection; calibrated differences do not. */
+export function levelAxisOffset(relative = displayUnit.get() === 'dB'): number {
+	return relative ? 0 : displayOffset.get();
+}
+
 export function hasDisplayBounds(): boolean { return zoomEnabled.get() && getLevelView() !== null; }
 export function getDisplayTop(): number {
-	return hasDisplayBounds() ? getLevelView()!.top + displayOffset.get() : getDisplayRef();
+	return hasDisplayBounds() ? getLevelView()!.top + levelAxisOffset() : getDisplayRef();
 }
 export function getDisplayRange(): number {
 	const bounds = hasDisplayBounds() ? getLevelView() : null;
 	return bounds ? bounds.top - bounds.bottom : totalDivs * dbPerDiv;
 }
-export function displayBoundsMin(): number { return rawToDisplayRef(-300); }
-export function displayBoundsMax(): number { return rawToDisplayRef(100); }
+export function displayBoundsMin(): number { return -300 + levelAxisOffset(); }
+export function displayBoundsMax(): number { return 100 + levelAxisOffset(); }
 export function setDisplayBounds(top: number, bottom: number): boolean {
 	if (!Number.isFinite(top) || !Number.isFinite(bottom)) return false;
-	const offset = displayOffset.get();
+	const offset = levelAxisOffset();
 	return setLevelView(Math.min(100, Math.max(-300, top - offset)),
 		Math.min(100, Math.max(-300, bottom - offset)));
 }
@@ -167,7 +163,6 @@ export function rejectDisplayRefRequest(): boolean {
  * refused write is a normal outcome: a higher-priority owner is active).
  */
 export function setDisplayRef(source: DisplayRefSource, v: number): boolean {
-	if (source === 'normalize' && currentGraphMode() === 'sdr') return false;
 	if (source === 'mode' && (currentGraphMode() === 'sdr' || owner !== null)) return false;
 	if (source === 'user') {
 		const raw = hardwareRefForDisplay(v);
@@ -200,5 +195,5 @@ export function setDisplayRef(source: DisplayRefSource, v: number): boolean {
 export function noteDisplayRefReport(v: number): void {
 	if (!Number.isFinite(v)) return;
 	reported = v;
-	if (pending !== null && Math.abs(pending.want - v) < 0.5) cancelDisplayRefRequest();
+	if (pending !== null && Math.abs(pending.want - v) < 0.05) cancelDisplayRefRequest();
 }

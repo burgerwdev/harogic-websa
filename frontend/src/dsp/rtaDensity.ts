@@ -63,13 +63,13 @@ export function advancePacketDensity(
       cell = next;
     }
   }
-  const rows = new Int32Array(256);
-  for (let value = 0; value < 256; value++) {
-    rows[value] = Math.round((grid.refTop - packet.offset - value * packet.scale) / grid.dBPerBin);
+  const packetRows = new Int32Array(256);
+  for (let value = 0; value < packetRows.length; value++) {
+    packetRows[value] = Math.round((grid.refTop - packet.offset - value * packet.scale) / grid.dBPerBin);
   }
   for (let base = 0; base < packet.samples.length; base += freq.length) {
     for (let i = 0; i < freq.length; i++) {
-      const row = rows[packet.samples[base + i]];
+      const row = packetRows[packet.samples[base + i]];
       if (row < 0 || row >= bins) continue;
       const cell = i * bins + row;
       if (grid.values[cell] === 0) { grid.next[cell] = grid.heads[i]; grid.heads[i] = cell; }
@@ -110,7 +110,8 @@ export function advanceDensity(
 	if (mode === 'VIEW' && source === 'trace' && prev && prev.source === source && sameAxis) { prev.freq = freq; return prev; }
 	if (!(bins > 0) || !(dBPerBin > 0)) return prev;
 	const reuse = prev !== null && prev.heads.length === spec.length && prev.bins === bins
-		&& prev.refTop === refTop && prev.dBPerBin === dBPerBin && sameAxis && prev.source === source;
+		&& Math.abs(prev.refTop - refTop) < 1e-4 && Math.abs(prev.dBPerBin - dBPerBin) < 1e-6
+		&& sameAxis && prev.source === source;
 	const grid: DensityGrid = reuse ? prev! : {
 		values: new Float32Array(spec.length * bins),
 		next: new Int32Array(spec.length * bins),
@@ -198,7 +199,7 @@ export function rasterDensity(
 	const [first, end] = visibleBinRange(freq, lo, hi);
 	const scale = width / (hi - lo);
 	for (let i = first; i < end; i++) {
-		if (!Number.isFinite(samples[i])) continue;
+		if (!Number.isFinite(samples[i]) || heads[i] === -1) continue;
 		const hz = freq[i];
 		const left = i === 0 || !Number.isFinite(samples[i - 1]) ? hz : freq[i - 1];
 		const right = i === freq.length - 1 || !Number.isFinite(samples[i + 1]) ? hz : freq[i + 1];
@@ -306,24 +307,25 @@ export function rasterSparseDensity(
 	sparseLeft.fill(0, 0, bins);
 	sparseRight.fill(0, 0, bins);
 	for (let i = first; i + 1 < end; i++) {
-		if (!Number.isFinite(samples[i]) || !Number.isFinite(samples[i + 1])) continue;
+		if (!Number.isFinite(samples[i]) || !Number.isFinite(samples[i + 1]) || heads[i] === -1 || heads[i + 1] === -1) continue;
 		const left = freq[i], right = freq[i + 1];
 		if (!(right > left) || right < lo || left > hi) continue;
 		// Clear through the sparse lists below; they already record exactly the touched rows.
 		let leftTotal = 0, rightTotal = 0;
+		const leftCol = i * bins, rightCol = (i + 1) * bins;
 		for (let cell = heads[i]; cell !== -1; cell = next[cell]) {
-			const row = cell % bins;
+			const row = cell - leftCol;
 			sparseLeft[row] = values[cell];
 			leftTotal += values[cell];
 		}
 		for (let cell = heads[i + 1]; cell !== -1; cell = next[cell]) {
-			const row = cell % bins;
+			const row = cell - rightCol;
 			sparseRight[row] = values[cell];
 			rightTotal += values[cell];
 		}
 		if (!(leftTotal > 0) || !(rightTotal > 0)) {
-			for (let cell = heads[i]; cell !== -1; cell = next[cell]) sparseLeft[cell % bins] = 0;
-			for (let cell = heads[i + 1]; cell !== -1; cell = next[cell]) sparseRight[cell % bins] = 0;
+			for (let cell = heads[i]; cell !== -1; cell = next[cell]) sparseLeft[cell - leftCol] = 0;
+			for (let cell = heads[i + 1]; cell !== -1; cell = next[cell]) sparseRight[cell - rightCol] = 0;
 			continue;
 		}
 		let a = 0, b = 0, aMass = 0, bMass = 0, aUsed = 0, bUsed = 0, segments = 0;
@@ -382,8 +384,8 @@ export function rasterSparseDensity(
 				}
 			}
 		}
-		for (let cell = heads[i]; cell !== -1; cell = next[cell]) sparseLeft[cell % bins] = 0;
-		for (let cell = heads[i + 1]; cell !== -1; cell = next[cell]) sparseRight[cell % bins] = 0;
+		for (let cell = heads[i]; cell !== -1; cell = next[cell]) sparseLeft[cell - leftCol] = 0;
+		for (let cell = heads[i + 1]; cell !== -1; cell = next[cell]) sparseRight[cell - rightCol] = 0;
 	}
 	// Resolved pairs already contain their endpoints as continuous bands. Only isolated
 	// points, an uncovered right endpoint, and subpixel carriers need a native projection.
@@ -400,10 +402,10 @@ export function rasterSparseDensity(
 		const covered = (hasLeft && centreFreq >= freq[i - 1] && centreFreq < freq[i])
 			|| (hasRight && centreFreq >= freq[i] && centreFreq < freq[i + 1]);
 		if (!subpixel && (hasLeft || hasRight) && covered) continue;
-		sparseLeft.fill(0, 0, bins);
+		const colBase = i * bins;
 		let firstBin = bins, endBin = 0;
 		for (let cell = heads[i]; cell !== -1; cell = next[cell]) {
-			const bin = cell % bins;
+			const bin = cell - colBase;
 			sparseLeft[bin] = values[cell];
 			firstBin = Math.min(firstBin, bin); endBin = Math.max(endBin, bin + 1);
 		}
@@ -422,6 +424,7 @@ export function rasterSparseDensity(
 			const k = row * width + x;
 			out[k] = Math.max(out[k], value);
 		}
+		for (let cell = heads[i]; cell !== -1; cell = next[cell]) sparseLeft[cell - colBase] = 0;
 	}
 	if (bounds) { bounds.firstBin = occupiedFirst; bounds.endBin = occupiedEnd; }
 }
@@ -491,26 +494,34 @@ export function paintProbabilityDensity(
   firstCentre: number, rowPitch: number, footprint: number, palette: DensityPalette, rowOffset = 0,
   height = pixels.length / (cols * 4),
 ): void {
-  pixels.fill(0);
   const packed = new Uint32Array(pixels.buffer, pixels.byteOffset, pixels.byteLength / 4);
+  const rows = Math.min(height, Math.floor(packed.length / cols));
+  packed.fill(0, 0, rows * cols);
   const radius = Math.max(0, (footprint / rowPitch - 1) / 2);
-  const at = (row: number, x: number) => row >= 0 && row < bins ? raster[row * cols + x] : 0;
-  for (let y = 0; y < Math.min(height, packed.length / cols); y++) {
+  for (let y = 0; y < rows; y++) {
     const centre = (rowOffset + y + 0.5 - firstCentre) / rowPitch;
     const low = centre - radius, high = centre + radius;
     const a = Math.floor(low), b = Math.floor(high), left = low - a, right = high - b;
     const aBase = a * cols, nextBase = (a + 1) * cols;
     const hasA = a >= 0 && a < bins, hasNext = a + 1 >= 0 && a + 1 < bins;
+    const bBase = b * cols, bNextBase = (b + 1) * cols;
+    const hasB = b >= 0 && b < bins, hasBNext = b + 1 >= 0 && b + 1 < bins;
+    const midStart = Math.max(0, a + 1), midEnd = Math.min(b, bins - 1);
+    const outBase = y * cols;
     for (let x = 0; x < cols; x++) {
       let value = (hasA ? raster[aBase + x] : 0) * (1 - left) + (hasNext ? raster[nextBase + x] : 0) * left;
       if (radius > 0) {
-        value = Math.max(value, at(b, x) * (1 - right) + at(b + 1, x) * right);
-        for (let row = Math.max(0, a + 1); row <= Math.min(b, bins - 1); row++) value = Math.max(value, at(row, x));
+        const rightVal = (hasB ? raster[bBase + x] : 0) * (1 - right) + (hasBNext ? raster[bNextBase + x] : 0) * right;
+        if (rightVal > value) value = rightVal;
+        for (let row = midStart; row <= midEnd; row++) {
+          const v = raster[row * cols + x];
+          if (v > value) value = v;
+        }
       }
       if (!(value > 0)) continue;
       probabilitySample[0] = value;
       const index = Math.min(palette.maxIndex, probabilityBits[0] >>> 15);
-      packed[y * cols + x] = (Math.round(palette.alpha[index]) << 24) | palette.colours[index];
+      packed[outBase + x] = (Math.round(palette.alpha[index]) << 24) | palette.colours[index];
     }
   }
 }

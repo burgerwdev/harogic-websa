@@ -1,8 +1,8 @@
 // Canvas layout
 import { W, H, MARGIN } from '../core/store';
 import * as S from '../core/store';
-import { getDisplayRange, getDisplayTop } from '../ui/displayRef';
-import { displayOffset } from '../ui/displayState';
+import { clampBin, markerBinOffset } from '../core/markerCommon';
+import { getDisplayRange, getDisplayTop, levelAxisOffset } from '../ui/displayRef';
 import { xAxisTransform, yAxisTransform } from '../ui/axisDrag';
 import { getCapture, getView, isZoomed } from '../ui/spectrumViewport';
 export { W, H, MARGIN };
@@ -10,8 +10,8 @@ export function plotRect() {
   return { x: MARGIN.left, y: MARGIN.top, w: W - MARGIN.left - MARGIN.right, h: H - MARGIN.top - MARGIN.bottom };
 }
 
-export function getY(val: number): number {
-  if (isFinite(val)) val += displayOffset.get();
+export function getY(val: number, relative?: boolean): number {
+  if (isFinite(val)) val += levelAxisOffset(relative);
   const top = getDisplayTop(), bottom = top - getDisplayRange();
   if (!isFinite(val)) val = bottom - 10;
   const rect = plotRect();
@@ -59,6 +59,12 @@ export function getX(idx: number, points: number): number {
   const t = xAxisTransform();
   if (!t) return x;
   return rect.x + (x - rect.x) * t.sx + t.dxFrac * rect.w;
+}
+
+export function markerX(marker: S.MarkerState, points: number): number {
+  const idx = clampBin(marker.idx, points);
+  const offset = S.freqArray?.length === points ? markerBinOffset(marker, idx) : 0;
+  return getX(idx + offset, points);
 }
 
 /**

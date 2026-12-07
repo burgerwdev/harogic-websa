@@ -5,6 +5,7 @@ import { requestRender } from '../render/redraw';
 import { registerMeasurementTab } from '../ui/measureRegistry';
 
 import { getDisplayPowers } from '../dsp/peaks';
+import { lowerBound } from '../dsp/grid';
 import { t } from '../core/i18n';
 import { fmtF } from '../core/fmt';
 import { canvasColors } from '../core/theme';
@@ -38,25 +39,28 @@ function thresholdValidation(input: HTMLInputElement | null, message: string): v
 export function measureAmp() {
   if (!S.measOn || S.measTabSel !== 'amp' || !sweptMeasurementsAvailable()) return;
   const dp = getDisplayPowers();
-  if (!dp || !S.freqArray || S.freqArray!.length < 2) return;
+  const fa = S.freqArray;
+  if (!dp || !fa || fa.length < 2) return;
   const inp = document.getElementById('input-ampdbs') as HTMLInputElement | null;
-  const thrs = thresholds(inp?.value || '3,10,20');
+  const thrs = thresholds(inp ? inp.value : '3,10,20');
   if (!thrs.length) { thresholdValidation(inp, t('meas_invalid_thresholds')); return; }
   thresholdValidation(inp, '');
-  let pi = 0, pv = -1e9;
-  for (let i = 0; i < dp.length; i++) if (dp[i] > pv) { pv = dp[i]; pi = i; }
+  let pi = -1, pv = -Infinity;
+  for (let i = 0; i < dp.length; i++) if (Number.isFinite(dp[i]) && dp[i] > pv) { pv = dp[i]; pi = i; }
+  if (pi < 0) { S.setAmpRes(null); requestRender(); return; }
   const rows: { thr: number; lf: number; rf: number; bw: number; hasL: boolean; hasR: boolean }[] = [];
   const n = dp.length;
-  const fa = S.freqArray;
   for (const thr of thrs) {
     const th = pv - thr;
-    let li = pi; while (li > 0 && dp[li - 1] > th) li--;
-    let ri = pi; while (ri < n - 1 && dp[ri + 1] > th) ri++;
-    const hasL = !(li === 0 && dp[0] > th);
-    const hasR = !(ri === n - 1 && dp[n - 1] > th);
+    let li = pi; while (li > 0 && Number.isFinite(dp[li - 1]) && dp[li - 1] > th) li--;
+    let ri = pi; while (ri < n - 1 && Number.isFinite(dp[ri + 1]) && dp[ri + 1] > th) ri++;
+    const hasL = li > 0;
+    const hasR = ri < n - 1;
+    if ((hasL && !Number.isFinite(dp[li - 1])) || (hasR && !Number.isFinite(dp[ri + 1]))) continue;
     if (!hasL && !hasR) continue;
-    const lf = hasL ? crossX(dp, li, th, -1) : fa![0];
-    const rf = hasR ? crossX(dp, ri, th, +1) : fa![n - 1];
+    const lf = hasL ? crossX(dp, li, th, -1) : fa[0];
+    const rf = hasR ? crossX(dp, ri, th, +1) : fa[n - 1];
+    if (!Number.isFinite(lf) || !Number.isFinite(rf)) continue;
     rows.push({ thr, lf, rf, bw: rf - lf, hasL, hasR });
   }
   S.setAmpRes({ rows, peak: pv, pi });
@@ -65,10 +69,12 @@ export function measureAmp() {
 
 function crossX(powers: Float32Array, i: number, th: number, dir: number): number {
   const fa = S.freqArray!;
-  const a = powers[i], b = powers[i + dir];
-  if (a === b) return fa[i];
+  const j = i + dir;
+  if (j < 0 || j >= powers.length || j >= fa.length) return fa[i];
+  const a = powers[i], b = powers[j];
+  if (!Number.isFinite(a) || !Number.isFinite(b) || a === b) return fa[i];
   const t = (th - a) / (b - a);
-  return fa[i] + t * (fa[i + dir] - fa[i]);
+  return fa[i] + t * (fa[j] - fa[i]);
 }
 
 export function clearAmp() { S.setAmpRes(null); requestRender(); }
@@ -118,13 +124,13 @@ export function renderAmp(_powers: Float32Array) {
 }
 
 function getXIdx(f: number): number {
-  const p = plotRect();
   const fa = S.freqArray!;
   const n = fa.length;
-  let i0 = 0, i1 = n - 1;
-  for (let i = 0; i < n; i++) if (fa[i] >= f) { i1 = i; break; }
-  if (fa[i1] === fa[i0]) return p.x;
-  const t = (f - fa[i0]) / (fa[i1] - fa[i0]);
+  if (n < 2) return plotRect().x;
+  const i1 = Math.min(n - 1, lowerBound(fa, f));
+  const i0 = Math.max(0, i1 - 1);
+  if (fa[i1] === fa[i0]) return getX(i0, n);
+  const t = Math.max(0, Math.min(1, (f - fa[i0]) / (fa[i1] - fa[i0])));
   return getX(i0 + t * (i1 - i0), n);
 }
 

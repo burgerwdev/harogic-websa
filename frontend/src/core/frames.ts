@@ -89,11 +89,15 @@ export interface BasebandFrame {
 
 export type DecodedFrame = FreqFrame | PowrFrame | RtaFrame | BasebandFrame;
 
+const utf8Decoder = new TextDecoder();
+const TRIG_INT_KEYS = ['frames', 'generation', 'capture_id', 'packet_index', 'packet_count'] as const;
+const TRIG_BOOL_KEYS = ['waiting', 'complete', 'simulated', 'supported', 'valid', 'trigger_missed'] as const;
+
 /** ASCII magic of a binary frame, or '' when the buffer is too short. */
 export function frameMagic(data: ArrayBuffer): string {
 	if (data.byteLength < 4) return '';
-	const v = new DataView(data, 0, 4);
-	return String.fromCharCode(v.getUint8(0), v.getUint8(1), v.getUint8(2), v.getUint8(3));
+	const b = new Uint8Array(data, 0, 4);
+	return String.fromCharCode(b[0], b[1], b[2], b[3]);
 }
 
 export function decodeFrame(data: ArrayBuffer): DecodedFrame | null {
@@ -101,55 +105,55 @@ export function decodeFrame(data: ArrayBuffer): DecodedFrame | null {
 	const magic = frameMagic(data);
 	if (magic === MAGIC_BASEBAND || magic === MAGIC_AUXILIARY) return decodeBaseband(data, magic);
 	if (data.byteLength < COMMON_HEADER_BYTES) return null;
-	const head = new DataView(data, 4, 12);
-	const version = head.getUint32(0, true);
-	const points = head.getUint32(4, true);
-	const sweepMs = head.getFloat32(8, true);
+	const view = new DataView(data);
+	const version = view.getUint32(4, true);
+	const points = view.getUint32(8, true);
 	if (magic === MAGIC_FREQ) {
 		if (data.byteLength !== COMMON_HEADER_BYTES + points * 8) return null;
-		return { kind: 'freq', version, points, sweepMs, freq: new Float64Array(data, COMMON_HEADER_BYTES, points) };
+		return { kind: 'freq', version, points, sweepMs: view.getFloat32(12, true), freq: new Float64Array(data, COMMON_HEADER_BYTES, points) };
 	}
 	if (magic === MAGIC_POWR) {
 		if (data.byteLength !== COMMON_HEADER_BYTES + points * 4) return null;
-		return { kind: 'powr', version, points, sweepMs, power: new Float32Array(data, COMMON_HEADER_BYTES, points) };
+		return { kind: 'powr', version, points, sweepMs: view.getFloat32(12, true), power: new Float32Array(data, COMMON_HEADER_BYTES, points) };
 	}
 	if (magic === MAGIC_RTAF || magic === MAGIC_RTA2 || magic === MAGIC_RTA3) {
 		if (data.byteLength < RTA_HEADER_BYTES) return null;
-		const hdr = new DataView(data, 4, 20);
-		const wfLen = hdr.getUint16(8, true);
-		const maxDensity = hdr.getUint16(10, true);
-		const startHz = hdr.getFloat64(12, true);
+		const wfLen = view.getUint16(12, true);
+		const maxDensity = view.getUint16(14, true);
+		const startHz = view.getFloat64(16, true);
 		const expected = RTA_HEADER_BYTES + points * 8 + points * 4 + wfLen * 2 + 8;
 		if (points < 2 || wfLen < 1 || data.byteLength < expected) return null;
 		let trigger: TriggerMetadata | undefined;
-    let packet: RtaPacket | undefined;
-    let trailerOffset = expected;
-    if (magic === MAGIC_RTA3) {
-      if (data.byteLength < expected + 24) return null;
-      const density = new DataView(data, expected, 24);
-      const length = density.getUint32(4, true);
-      const scale = density.getFloat32(8, true), offset = density.getFloat32(12, true);
-      if (density.getUint32(0, true) !== 0x534e4544 || !length || length > 16 * 1024 * 1024
-          || length % points !== 0 || !(scale > 0) || !Number.isFinite(scale) || !Number.isFinite(offset)
-          || data.byteLength < expected + 24 + length) return null;
-      packet = { samples: new Uint8Array(data, expected + 24, length), scale, offset,
-        sequence: density.getBigUint64(16, true) };
-      trailerOffset += 24 + length;
-    }
+		let packet: RtaPacket | undefined;
+		let trailerOffset = expected;
+		if (magic === MAGIC_RTA3) {
+			if (data.byteLength < expected + 24) return null;
+			const length = view.getUint32(expected + 4, true);
+			const scale = view.getFloat32(expected + 8, true);
+			const offset = view.getFloat32(expected + 12, true);
+			if (view.getUint32(expected, true) !== 0x534e4544 || !length || length > 16 * 1024 * 1024
+				|| length % points !== 0 || !(scale > 0) || !Number.isFinite(scale) || !Number.isFinite(offset)
+				|| data.byteLength < expected + 24 + length) return null;
+			packet = {
+				samples: new Uint8Array(data, expected + 24, length), scale, offset,
+				sequence: view.getBigUint64(expected + 16, true),
+			};
+			trailerOffset += 24 + length;
+		}
 		if (magic === MAGIC_RTAF) {
 			if (data.byteLength !== expected) return null;
 		} else {
 			if (data.byteLength < trailerOffset + 8) return null;
-			const trailer = new DataView(data, trailerOffset);
-			if (trailer.getUint32(0, true) !== 0x47495254 || trailer.getUint32(4, true) !== data.byteLength - trailerOffset - 8) return null;
+			if (view.getUint32(trailerOffset, true) !== 0x47495254
+				|| view.getUint32(trailerOffset + 4, true) !== data.byteLength - trailerOffset - 8) return null;
 			try {
-				const value: unknown = JSON.parse(new TextDecoder().decode(new Uint8Array(data, trailerOffset + 8)));
+				const value: unknown = JSON.parse(utf8Decoder.decode(new Uint8Array(data, trailerOffset + 8)));
 				if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
 				const record = value as Record<string, unknown>;
-				for (const key of ['frames', 'generation', 'capture_id', 'packet_index', 'packet_count']) {
+				for (const key of TRIG_INT_KEYS) {
 					if (record[key] != null && (typeof record[key] !== 'number' || !Number.isSafeInteger(record[key]) || Number(record[key]) < 0)) return null;
 				}
-				for (const key of ['waiting', 'complete', 'simulated', 'supported', 'valid', 'trigger_missed']) if (record[key] != null && typeof record[key] !== 'boolean') return null;
+				for (const key of TRIG_BOOL_KEYS) if (record[key] != null && typeof record[key] !== 'boolean') return null;
 				if (record.source != null && typeof record.source !== 'string') return null;
 				if (record.last_sdk_status != null && (typeof record.last_sdk_status !== 'number' || !Number.isSafeInteger(record.last_sdk_status))) return null;
 				trigger = record;
@@ -162,8 +166,8 @@ export function decodeFrame(data: ArrayBuffer): DecodedFrame | null {
 		off += points * 4;
 		const wfRow = new Uint16Array(data, off, wfLen);
 		off += wfLen * 2;
-		const stopHz = new DataView(data, off, 8).getFloat64(0, true);
-		return { kind: 'rta', version, points, sweepMs, wfLen, maxDensity, startHz, stopHz, freq, spec, wfRow, trigger, packet };
+		const stopHz = view.getFloat64(off, true);
+		return { kind: 'rta', version, points, sweepMs: 0, wfLen, maxDensity, startHz, stopHz, freq, spec, wfRow, trigger, packet };
 	}
 	return null;
 }

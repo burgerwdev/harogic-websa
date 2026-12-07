@@ -35,7 +35,7 @@ type TriggerActual = unsafe extern "C" fn(*mut c_void, *mut RtaTriggerActual) ->
 type PacketRead = unsafe extern "C" fn(*mut c_void, *mut u8, u32, *mut PacketInfo) -> c_int;
 
 #[repr(C)]
-#[derive(Default)]
+#[derive(Clone, Copy, Default, PartialEq)]
 struct PacketInfo {
     length: u32,
     scale: f32,
@@ -321,15 +321,29 @@ fn geometry_of(actual: &RtaActual) -> Result<RtaGeometry, String> {
     })
 }
 
+type NextV3 = unsafe extern "C" fn(
+    *mut c_void,
+    *mut f64,
+    *mut f32,
+    u32,
+    *mut u32,
+    *mut RtaTriggerActual,
+    *mut u8,
+    u32,
+    *mut PacketInfo,
+) -> c_int;
+
 struct Device {
     library: *mut c_void,
     handle: *mut c_void,
     reconfig: Reconfig,
     next: Next,
+    next_v3: Option<NextV3>,
     close: Close,
     gnss: Option<Gnss>,
     trigger_actual: TriggerActual,
     packet_read: Option<PacketRead>,
+    packet_len_hint: usize,
     /// Stale after a bus error (-8/-9): never hand the handle back to the vendor library.
     abandoned: bool,
     geometry: RtaGeometry,
@@ -343,10 +357,13 @@ impl Device {
         let path = CString::new(path).map_err(|_| "invalid SDK shim path")?;
         let library = unsafe { dlopen(path.as_ptr(), SDK_DLOPEN_FLAGS) };
         if library.is_null() {
-            return Err(format!(
-                "SDK shim: {}",
-                unsafe { CStr::from_ptr(dlerror()) }.to_string_lossy()
-            ));
+            let err = unsafe { dlerror() };
+            let detail = if err.is_null() {
+                "unknown dlopen error".to_owned()
+            } else {
+                unsafe { CStr::from_ptr(err) }.to_string_lossy().into_owned()
+            };
+            return Err(format!("SDK shim: {detail}"));
         }
         let result = (|| {
             unsafe { register_sdk_session(library)?; }
@@ -389,15 +406,20 @@ impl Device {
                 (!gnss_ptr.is_null()).then(|| unsafe { std::mem::transmute(gnss_ptr) });
             let packet_ptr = unsafe { dlsym(library, b"san90_rta_packet_v1\0".as_ptr().cast()) };
             let packet_read = (!packet_ptr.is_null()).then(|| unsafe { std::mem::transmute(packet_ptr) });
+            let next_v3_ptr = unsafe { dlsym(library, b"san90_rta_next_v3\0".as_ptr().cast()) };
+            let next_v3: Option<NextV3> =
+                (!next_v3_ptr.is_null()).then(|| unsafe { std::mem::transmute(next_v3_ptr) });
             Ok(Self {
                 library,
                 handle,
                 reconfig,
                 next,
+                next_v3,
                 close,
                 gnss,
                 trigger_actual,
                 packet_read,
+                packet_len_hint: 0,
                 abandoned: false,
                 geometry,
             })
@@ -412,6 +434,7 @@ impl Device {
 
     fn reconfigure(&mut self, params: &RtaParams) -> Result<RtaGeometry, SdkFailure> {
         let (mut actual, request) = (RtaActual::default(), request_of(params));
+        self.packet_len_hint = 0;
         let status = unsafe { (self.reconfig)(self.handle, &request, &mut actual) };
         if status != 0 {
             // Non-link failures are rolled back by reconfig_v2 on this same session.
@@ -450,14 +473,25 @@ impl Device {
         let mut freq = vec![0.0; capacity as usize];
         let mut power = vec![0.0f32; capacity as usize];
         let mut points = 0;
-        let status = unsafe {
-            (self.next)(
-                self.handle,
-                freq.as_mut_ptr(),
-                power.as_mut_ptr(),
-                capacity,
-                &mut points,
-            )
+        let mut trigger = RtaTriggerActual::default();
+        let mut combined_packet = None;
+        let status = if let Some(next) = self.next_v3 {
+            let mut info = PacketInfo::default();
+            let mut samples = vec![0; self.packet_len_hint];
+            let buffer = if samples.is_empty() { std::ptr::null_mut() } else { samples.as_mut_ptr() };
+            let status = unsafe {
+                next(self.handle, freq.as_mut_ptr(), power.as_mut_ptr(), capacity, &mut points,
+                    &mut trigger, buffer, samples.len() as u32, &mut info)
+            };
+            if status != 0 && points != 0 {
+                // A nonzero point count identifies a packet metadata error after acquisition.
+                self.packet_len_hint = 0;
+                return Err(SdkFailure { status, message: format!("SDK RTA packet geometry status={status}") });
+            }
+            combined_packet = Some((info, samples));
+            status
+        } else {
+            unsafe { (self.next)(self.handle, freq.as_mut_ptr(), power.as_mut_ptr(), capacity, &mut points) }
         };
         if status != 0 {
             if !crate::hardware_swp::WARN_STATUS.contains(&status) && status != -304 {
@@ -483,31 +517,54 @@ impl Device {
                 message: "SDK RTA returned nonfinite data".into(),
             });
         }
-        Ok(RtaFrame {
-            geometry: self.geometry,
-            freq,
-            power,
-            trigger: self.read_trigger()?,
-            packet: self.read_packet()?,
-        })
+        if combined_packet.is_none() {
+            trigger = self.read_trigger()?;
+        } else if trigger.packet_index == 0 {
+            trigger.complete = -1;
+        }
+        let packet = self.read_packet(combined_packet)?;
+        Ok(RtaFrame { geometry: self.geometry, freq, power, trigger, packet })
     }
 
-    fn read_packet(&self) -> Result<Option<RtaPacket>, SdkFailure> {
-        let Some(read) = self.packet_read else { return Ok(None); };
-        let mut info = PacketInfo::default();
-        let mut status = unsafe { read(self.handle, std::ptr::null_mut(), 0, &mut info) };
-        let capacity = info.length;
-        if status == 0 && (capacity == 0 || capacity > 16 * 1024 * 1024
-            || capacity % self.geometry.points != 0 || !info.scale.is_finite()
-            || info.scale <= 0.0 || !info.offset.is_finite()) { status = -102; }
-        if status != 0 {
-            return Err(SdkFailure { status, message: format!("SDK RTA packet geometry status={status}") });
+    fn read_packet(&mut self, combined: Option<(PacketInfo, Vec<u8>)>) -> Result<Option<RtaPacket>, SdkFailure> {
+        self.packet_len_hint = 0;
+        let (info, mut samples) = match combined {
+            Some((info, _)) if info.length == 0 => return Ok(None),
+            Some(packet) => packet,
+            None => {
+                let Some(read) = self.packet_read else { return Ok(None); };
+                let mut info = PacketInfo::default();
+                let status = unsafe { read(self.handle, std::ptr::null_mut(), 0, &mut info) };
+                if status != 0 {
+                    return Err(SdkFailure { status, message: format!("SDK RTA packet geometry status={status}") });
+                }
+                (info, Vec::new())
+            }
+        };
+        if info.length == 0 || info.length > 16 * 1024 * 1024 || info.length % self.geometry.points != 0
+            || !info.scale.is_finite() || info.scale <= 0.0 || !info.offset.is_finite()
+        {
+            return Err(SdkFailure { status: -102, message: "SDK RTA packet geometry status=-102".into() });
         }
-        let mut samples = vec![0; capacity as usize];
-        status = unsafe { read(self.handle, samples.as_mut_ptr(), capacity, &mut info) };
-        if status != 0 || info.length != capacity {
-            return Err(SdkFailure { status, message: format!("SDK RTA packet read status={status}") });
+        let len = info.length as usize;
+        if samples.len() < len {
+            let Some(read) = self.packet_read else {
+                self.packet_len_hint = len;
+                return Ok(None);
+            };
+            samples = vec![0; len];
+            let mut copied = info;
+            let status = unsafe { read(self.handle, samples.as_mut_ptr(), info.length, &mut copied) };
+            if status != 0 || copied != info {
+                return Err(SdkFailure {
+                    status: if status != 0 { status } else { -102 },
+                    message: "SDK RTA packet copy failed or its metadata changed".into(),
+                });
+            }
+        } else {
+            samples.truncate(len);
         }
+        if self.next_v3.is_some() { self.packet_len_hint = len; }
         Ok(Some(RtaPacket { samples, scale: info.scale, offset: info.offset, sequence: info.sequence }))
     }
 
@@ -568,8 +625,8 @@ enum OwnerCommand {
 pub struct HardwareRta {
     pub geometry: RtaGeometry,
     pub device_info: Option<crate::hardware_swp::DeviceInfo>,
-    /// Single-flight requests: the caller is serialized behind the service lock.
-    tx: SyncSender<OwnerCommand>,
+    /// Dropping the sender wakes an idle owner before the join.
+    tx: Option<SyncSender<OwnerCommand>>,
     stop: Arc<AtomicBool>,
     owner: Option<JoinHandle<()>>,
 }
@@ -638,7 +695,7 @@ impl HardwareRta {
         Ok(Self {
             geometry,
             device_info,
-            tx,
+            tx: Some(tx),
             stop,
             owner: Some(owner),
         })
@@ -649,7 +706,8 @@ impl HardwareRta {
         make: impl FnOnce(SyncSender<T>) -> OwnerCommand,
         timeout: Duration,
     ) -> Option<T> {
-        call_owner(&self.tx, &self.stop, make, timeout).ok()
+        let tx = self.tx.as_ref()?;
+        call_owner(tx, &self.stop, make, timeout).ok()
     }
 
     /// In-place profile change on the open handle (Python rta.py _configure_locked).
@@ -700,6 +758,7 @@ impl HardwareRta {
 impl Drop for HardwareRta {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
+        self.tx.take();
         if let Some(owner) = self.owner.take() {
             finish_owner(owner, OWNER_STOP_TIMEOUT);
         }
@@ -716,7 +775,7 @@ mod tests {
     use crate::hardware_swp::owner_tests;
 
     fn test_hardware(tx: SyncSender<OwnerCommand>, stop: Arc<AtomicBool>, owner: Option<JoinHandle<()>>) -> HardwareRta {
-        HardwareRta { geometry: RtaGeometry::default(), device_info: None, tx, stop, owner }
+        HardwareRta { geometry: RtaGeometry::default(), device_info: None, tx: Some(tx), stop, owner }
     }
 
     #[test]

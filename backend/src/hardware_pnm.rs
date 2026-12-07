@@ -282,10 +282,12 @@ impl Drop for Device {
     }
 }
 
+type Reply<T> = SyncSender<Result<T, String>>;
+
 pub struct HardwarePnm {
     pub device_info: Option<crate::hardware_swp::DeviceInfo>,
-    next_tx: SyncSender<SyncSender<Result<Option<PnmFrame>, String>>>,
-    gnss_tx: SyncSender<SyncSender<Result<GnssInfo, String>>>,
+    next_tx: Option<SyncSender<Reply<Option<PnmFrame>>>>,
+    gnss_tx: SyncSender<Reply<GnssInfo>>,
     error: Arc<Mutex<Option<String>>>,
     stop: Arc<AtomicBool>,
     owner: Option<JoinHandle<()>>,
@@ -300,9 +302,8 @@ impl HardwarePnm {
 
     fn start_with_timeout(path: String, params: PnmParams, timeout: Duration) -> Result<Self, String> {
         let (meta_tx, meta_rx) = mpsc::sync_channel(1);
-        let (gnss_tx, gnss_rx) = mpsc::sync_channel::<SyncSender<Result<GnssInfo, String>>>(1);
-        let (next_tx, next_rx) =
-            mpsc::sync_channel::<SyncSender<Result<Option<PnmFrame>, String>>>(1);
+        let (gnss_tx, gnss_rx) = mpsc::sync_channel::<Reply<GnssInfo>>(1);
+        let (next_tx, next_rx) = mpsc::sync_channel::<Reply<Option<PnmFrame>>>(1);
         let error = Arc::new(Mutex::new(None));
         let stop = Arc::new(AtomicBool::new(false));
         let owner_error = error.clone();
@@ -353,7 +354,7 @@ impl HardwarePnm {
         };
         Ok(Self {
             device_info,
-            next_tx,
+            next_tx: Some(next_tx),
             gnss_tx,
             error,
             stop,
@@ -371,10 +372,11 @@ impl HardwarePnm {
     }
 
     fn next_with_timeout(&self, timeout: Duration) -> Result<Option<PnmFrame>, String> {
-        self.call(&self.next_tx, timeout, "SDK PNM fetch stalled")
+        let sender = self.next_tx.as_ref().ok_or("SDK PNM owner closed")?;
+        self.call(sender, timeout, "SDK PNM fetch stalled")
     }
 
-    fn call<T>(&self, sender: &SyncSender<SyncSender<Result<T, String>>>, timeout: Duration, stalled: &str) -> Result<T, String> {
+    fn call<T>(&self, sender: &SyncSender<Reply<T>>, timeout: Duration, stalled: &str) -> Result<T, String> {
         if let Some(e) = self.error.lock().clone() {
             return Err(e);
         }
@@ -392,6 +394,7 @@ impl HardwarePnm {
 impl Drop for HardwarePnm {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
+        self.next_tx.take();
         if let Some(owner) = self.owner.take() {
             finish_owner(owner, OWNER_STOP_TIMEOUT);
         }
@@ -419,9 +422,22 @@ mod tests {
         }
     }
 
-    fn test_hardware(next_tx: SyncSender<SyncSender<Result<Option<PnmFrame>, String>>>, stop: Arc<AtomicBool>, owner: Option<JoinHandle<()>>) -> HardwarePnm {
+    fn test_hardware(next_tx: SyncSender<Reply<Option<PnmFrame>>>, stop: Arc<AtomicBool>, owner: Option<JoinHandle<()>>) -> HardwarePnm {
         let (gnss_tx, _gnss_rx) = mpsc::sync_channel(1);
-        HardwarePnm { device_info: None, next_tx, gnss_tx, error: Arc::new(Mutex::new(None)), stop, owner }
+        HardwarePnm { device_info: None, next_tx: Some(next_tx), gnss_tx, error: Arc::new(Mutex::new(None)), stop, owner }
+    }
+
+    #[test]
+    fn idle_owner_finishes_before_the_next_mode_needs_the_device() {
+        if !owner_tests::isolated("hardware_pnm::tests::idle_owner_finishes_before_the_next_mode_needs_the_device") { return; }
+        let (tx, rx) = mpsc::sync_channel(1);
+        let (finished, observed) = mpsc::channel();
+        let owner = std::thread::spawn(move || {
+            assert!(rx.recv().is_err());
+            finished.send(owner_slot_free().is_ok()).unwrap();
+        });
+        drop(test_hardware(tx, Arc::new(AtomicBool::new(false)), Some(owner)));
+        assert!(observed.recv_timeout(Duration::from_secs(2)).unwrap(), "idle owner was parked");
     }
 
     #[test]

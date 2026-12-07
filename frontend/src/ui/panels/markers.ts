@@ -1,38 +1,43 @@
-// Marker panel: selection, peak/valley navigation, centring and tracking.
 import * as S from '../../core/store';
 import { t } from '../../core/i18n';
-import { markerFreqHz } from '../../core/markerCommon';
+import { clampBin, markerDisplayFreqHz, markerFreqHz } from '../../core/markerCommon';
+import { normalizeCenterSpan } from '../../core/frequency';
 import { send } from '../../core/wsSend';
 import { assignMarkerToBestPeak, toggleMarkerTracking } from '../../dsp/markerTracking';
-import { findExtremesOrdered, getDisplayPowers, nextExtreme, parabolaFit, setMarkerIdx } from '../../dsp/peaks';
+import { fittedFrequency, getMarkerPowers, isMarkerRelativeDb, markerTraceIdx, nextExtreme, parabolaFit, setMarkerIdx } from '../../dsp/peaks';
 import { nearestIdxAtX } from '../../render/plot';
-import { requestRender } from '../../render/redraw';
+import { batchRender, requestRender } from '../../render/redraw';
 import { currentGraphMode } from '../graphMode';
-import { valleySeqPos } from '../measurePrefs';
+import { displayOffset, displayUnit } from '../displayState';
 import { updateFreqUIInputs } from '../freqInputs';
-import { sdrCenterHz, sdrDecimate } from '../sdrState';
+import { sdrCenterHz, sdrDecimate, sdrListenHz } from '../sdrState';
+import { cancelSdrTuneRequest } from '../sdrTuneRequest';
 import { spanHz } from '../freqState';
 import { beginFrequencyCommit } from './frequency';
-import { beginRtaAxisTransition } from './rta';
+import { beginRtaAxisTransition, clearRtaAccum } from './rta';
+import { commitRefLevel, setManualRelativeRef } from './refAmp';
 
-export function activeMarkerPeak() {
-  const p = getDisplayPowers(); if (!p) return;
-  let bi = 0, bv = -Infinity;
-  for (let i = 0; i < p.length; i++) { const v = p[i]; if (isFinite(v) && v > bv) { bv = v; bi = i; } }
-  setMarkerIdx(bi);
+function activeMarker(): S.MarkerState | undefined {
+  return S.markers.find(x => x.id === S.activeMkrId);
 }
 
-export function activeMarkerValley() {
-  const p = getDisplayPowers(); if (!p) return;
-  let bi = 0, bv = Infinity;
-  for (let i = 0; i < p.length; i++) { const v = p[i]; if (isFinite(v) && v < bv) { bv = v; bi = i; } }
-  const list = findExtremesOrdered('right', false);
-  valleySeqPos.set(list.findIndex((x: any) => Math.abs(x.i - bi) <= 3));
-  if (valleySeqPos.get() < 0) valleySeqPos.set(0);
-  const fit = parabolaFit(p, bi);
-  const bh = (S.freqArray && S.freqArray!.length > 1) ? S.freqArray![1] - S.freqArray![0] : 0;
-  setMarkerIdx(bi, S.freqArray![bi] + fit.dk * bh);
+function selectGlobalExtreme(peak: boolean) {
+  const powers = getMarkerPowers(activeMarker());
+  if (!powers) return;
+  let best = -1;
+  for (let i = 0; i < powers.length; i++) {
+    const value = powers[i];
+    if (!Number.isFinite(value)) continue;
+    if (best < 0 || (peak ? value > powers[best] : value < powers[best])) best = i;
+  }
+  if (best < 0) return;
+  const fa = S.freqArray;
+  const freq = fa?.length === powers.length ? fittedFrequency(fa, best, parabolaFit(powers, best).dk) : undefined;
+  setMarkerIdx(best, freq);
 }
+
+export function activeMarkerPeak() { selectGlobalExtreme(true); }
+export function activeMarkerValley() { selectGlobalExtreme(false); }
 
 export function activeMarkerNextPeakLeft() { nextExtreme('left', true); }
 
@@ -43,25 +48,62 @@ export function activeMarkerNextValleyLeft() { nextExtreme('left', false); }
 export function activeMarkerNextValleyRight() { nextExtreme('right', false); }
 
 export function markerToCenter() {
-  const m = S.markers.find(x => x.id === S.activeMkrId);
+  if (S.viewMode === 'harm' || S.viewMode === 'pnm') return;
+  const m = activeMarker();
   if (!m || !m.enabled) return;
-  const center = markerFreqHz(m.idx);
+  const rawCenter = markerDisplayFreqHz(m);
+  const clamped = normalizeCenterSpan(rawCenter, spanHz.get(), S.FREQ_MIN, S.FREQ_MAX);
+  if (!clamped) return;
+  const center = clamped.center;
   // S.rtaMode includes SDR; use the graph mode to select the backend command.
   if (currentGraphMode() === 'sdr') {
     // SET_SDR retunes the demod to the new centre, so the listen frequency follows the
     // marked signal — the same "put this signal at the centre" semantics as in SWP.
+    cancelSdrTuneRequest();
     sdrCenterHz.set(center);
+    sdrListenHz.set(center);
     send({ cmd: 'SET_SDR', center, decimate: Math.round(sdrDecimate.get()) });
   } else if (currentGraphMode() === 'rta') {
     const request_id = beginFrequencyCommit('rta-freq-settings', { center, span: spanHz.get() });
+    clearRtaAccum();
     beginRtaAxisTransition(request_id);
+    updateFreqUIInputs();
     send({ cmd: 'SET_RTA', center, request_id });
   } else {
-    const window = { center, span: spanHz.get() };
+    const window = { center, span: clamped.span };
     const request_id = beginFrequencyCommit('swp-freq-settings', window);
     updateFreqUIInputs();
     send({ cmd: 'SET_FREQ', ...window, request_id });
   }
+}
+
+export function markerToRefLevel() {
+  if (S.viewMode === 'harm' || S.viewMode === 'pnm') return;
+  const m = activeMarker();
+  if (!m || !m.enabled || m.mode === 'OFF') return;
+  const p = getMarkerPowers(m);
+  if (!p || !p.length) return;
+  const val = p[clampBin(m.idx, p.length)];
+  if (!Number.isFinite(val)) return;
+  if (isMarkerRelativeDb(m)) {
+    // SET_REF accepts absolute dBm.
+    if (displayUnit.get() === 'dB') {
+      const targetDb = Math.round(val * 10) / 10;
+      setManualRelativeRef(Math.max(-200, Math.min(200, targetDb)));
+      requestRender();
+    }
+    return;
+  }
+  const target = Math.round((val + displayOffset.get()) * 10) / 10;
+  commitRefLevel(target);
+}
+
+export function nudgeActiveMarker(deltaBins: number) {
+  const m = activeMarker();
+  if (!m || !m.enabled || m.mode === 'OFF') return;
+  const p = getMarkerPowers(m);
+  if (!p || !p.length) return;
+  batchRender(() => setMarkerIdx(clampBin(m.idx + deltaBins, p.length)), true);
 }
 
 export function selectMarker(id: number) {
@@ -71,9 +113,10 @@ export function selectMarker(id: number) {
   if (b) b.classList.add('active');
   const m = S.markers.find(x => x.id === id);
   if (!m) return;
+  const wasOff = !m.enabled || m.mode === 'OFF';
   m.enabled = true;
   if (m.mode === 'OFF') m.mode = 'NORMAL';
-  autoTrackMarker(m);
+  if (wasOff && m.freq == null) autoTrackMarker(m);
   updateMarkersAllBtn();
   syncMarkerTrackingToggle();
   requestRender();
@@ -104,7 +147,8 @@ export function updateMarkersAllBtn() {
   const allOn = S.markers.every(m => m.enabled && m.mode !== 'OFF');
   const el = document.getElementById('btn-markers-all');
   if (el) {
-    el.textContent = allOn ? t('all_on') : t('all_off');
+    const label = allOn ? t('all_on') : t('all_off');
+    if (el.textContent !== label) el.textContent = label;
     el.classList.toggle('active', allOn);
   }
 }
@@ -114,11 +158,21 @@ export function toggleMarkersAll() {
   if (allOn) {
     S.markers.forEach(m => { m.enabled = false; m.mode = 'OFF'; m.tracking = false; });
   } else {
-    // All on: track one peak at a time — M1 takes the strongest peak, later markers skip
-    // occupied positions and take the next strongest
-    // (consistent with the autoTrackMarker logic in selectMarker)
-    S.markers.forEach(m => { m.enabled = true; if (m.mode === 'OFF') m.mode = 'NORMAL'; });
-    S.markers.forEach(m => autoTrackMarker(m));
+    const occupiedByTrace = new Map<number, number[]>();
+    const fa = S.freqArray;
+    const fallbackIdx = fa && fa.length > 0 ? Math.floor(fa.length / 2) : 0;
+    S.markers.forEach(m => {
+      m.enabled = true;
+      if (m.mode === 'OFF') m.mode = 'NORMAL';
+      const ti = markerTraceIdx(m);
+      let occupied = occupiedByTrace.get(ti);
+      if (!occupied) { occupied = []; occupiedByTrace.set(ti, occupied); }
+      if (!assignMarkerToBestPeak(m, occupied) && m.freq == null) {
+        m.idx = fallbackIdx;
+        m.freq = markerFreqHz(fallbackIdx);
+        occupied.push(fallbackIdx);
+      }
+    });
   }
   updateMarkersAllBtn();
   syncMarkerTrackingToggle();

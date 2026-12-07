@@ -16,18 +16,32 @@ import { getMarqueePreview } from '../ui/spectrumZoomGestures';
 import { sdrListenHz } from '../ui/sdrState';
 import { sdrBadgeDragFrequency } from '../ui/sdrBadgeGesture';
 import { previewCaptureWindow, previewFreqWindow } from '../ui/axisDrag';
+import { plottableLevel } from './plot';
 import {
+	type FreqWindow,
 	getCapture,
 	getView,
-	viewportVersion,
 } from '../ui/spectrumViewport';
 
 let sized = false;
-let sizedVersion = -1;
+let renderedMarquee: FreqWindow | null = null;
 let ovW = 0, ovH = 0, ovRatio = 1;
+let observedOverview: HTMLCanvasElement | null = null;
+let overviewObserver: ResizeObserver | null = null;
 
-function sizeOverview(cv: HTMLCanvasElement, ver: number): boolean {
-	const w = cv.clientWidth, h = cv.clientHeight;   // layout-read-ok: resize path only (sized flag + version gate), never per frame
+function watchOverview(cv: HTMLCanvasElement): void {
+	if (observedOverview === cv) return;
+	overviewObserver?.disconnect();
+	observedOverview = cv;
+	sized = false;
+	if (typeof ResizeObserver !== 'undefined') {
+		overviewObserver = new ResizeObserver(() => { sized = false; });
+		overviewObserver.observe(cv);
+	}
+}
+
+function sizeOverview(cv: HTMLCanvasElement): boolean {
+	const w = cv.clientWidth, h = cv.clientHeight;   // layout-read-ok: resize path only (ResizeObserver + sized flag), never per frame
 	if (!w || !h) { sized = false; return false; }
 	const ratio = Math.max(1, Math.min(4, window.devicePixelRatio || 1));
 	const bw = Math.round(w * ratio), bh = Math.round(h * ratio);
@@ -35,31 +49,34 @@ function sizeOverview(cv: HTMLCanvasElement, ver: number): boolean {
 	if (cv.height !== bh) cv.height = bh;
 	ovW = w; ovH = h; ovRatio = ratio;
 	sized = true;
-	sizedVersion = ver;
 	return true;
 }
 
 /** Active-trace display levels for the overview sketch (null while nothing is drawn). */
 function overviewLevels(): Float32Array | null {
 	const idx = S.activeTraceIdx;
+	const trace = S.traces[idx];
+	if (!trace || trace.mode === 'OFF') return null;
 	if (S.rtaMode || S.sdrMode) {
-		const d = S.rtaData;
 		const disp = S.rtaDisplays[idx];
 		if (disp && disp.length > 1) return disp;
+		const d = S.rtaData;
 		return d && d.spec && d.spec.length > 1 ? d.spec : null;
 	}
-	const p = S.traces[idx]?.powers;
+	const p = trace.powers;
 	return p && p.length > 1 ? p : null;
 }
 
 /** One overview pass; a no-op unless the zoom UI is on and a capture window exists. */
-export function renderSpectrumZoomOverview(): void {
+export function renderSpectrumZoomOverview(marqueeOnly = false): void {
+	const marquee = getMarqueePreview();
+	if (marqueeOnly && marquee === renderedMarquee) return;
 	if (!isSpectrumZoomOn()) { sized = false; return; }
 	const cv = document.getElementById('zoom-overview') as HTMLCanvasElement | null;
 	if (!cv) return;
-	const ver = viewportVersion();
-	if (!sized || sizedVersion !== ver) {
-		if (!sizeOverview(cv, ver)) return;
+	watchOverview(cv);
+	if (!sized) {
+		if (!sizeOverview(cv)) return;
 	}
 	const ctx = cv.getContext('2d');
 	if (!ctx) return;
@@ -68,6 +85,7 @@ export function renderSpectrumZoomOverview(): void {
 	ctx.setTransform(ovRatio, 0, 0, ovRatio, 0, 0);
 	const col = canvasColors();
 	ctx.clearRect(0, 0, ovW, ovH);
+	renderedMarquee = marquee;
 	ctx.fillStyle = col.bg;
 	ctx.fillRect(0, 0, ovW, ovH);
 	if (!cap) return;
@@ -88,7 +106,7 @@ export function renderSpectrumZoomOverview(): void {
 	let lo = Infinity, hi = -Infinity;
 	for (let i = 0; i < n; i++) {
 		const v = powers[i];
-		if (Number.isFinite(v)) { if (v < lo) lo = v; if (v > hi) hi = v; }
+		if (plottableLevel(v)) { if (v < lo) lo = v; if (v > hi) hi = v; }
 	}
 	if (!Number.isFinite(lo) || !Number.isFinite(hi) || hi - lo < 1) { lo = -100; hi = 0; }
 	const pad = (hi - lo) * 0.1;
@@ -108,14 +126,14 @@ export function renderSpectrumZoomOverview(): void {
 			: index / (n - 1) * ovW;
 	let pen = false, i = 0;
 	while (i < end) {
-		if (!Number.isFinite(powers[i]) || (freq && !Number.isFinite(freq[i]))) {
+		if (!plottableLevel(powers[i]) || (freq && !Number.isFinite(freq[i]))) {
 			pen = false; i++; continue;
 		}
 		const first = i;
 		const column = Math.floor(xAt(i) / ovW * columns);
 		let min = i, max = i;
 		i++;
-		while (i < end && Number.isFinite(powers[i]) && (!freq || Number.isFinite(freq[i]))
+		while (i < end && plottableLevel(powers[i]) && (!freq || Number.isFinite(freq[i]))
 			&& Math.floor(xAt(i) / ovW * columns) === column) {
 			if (powers[i] < powers[min]) min = i;
 			if (powers[i] > powers[max]) max = i;
@@ -136,8 +154,7 @@ export function renderSpectrumZoomOverview(): void {
 
 	// View highlight: dim the outside, outline the window, edge handles on both sides.
 	const view = previewFreqWindow() ?? getView();
-	const marq = getMarqueePreview();
-	const win = marq ?? (view && isSubwindow(view, cap) ? view : null);
+	const win = marquee ?? (view && isSubwindow(view, cap) ? view : null);
 	if (win) {
 		const xa = (win.lo - cap.lo) / (cap.hi - cap.lo) * ovW;
 		const xb = (win.hi - cap.lo) / (cap.hi - cap.lo) * ovW;

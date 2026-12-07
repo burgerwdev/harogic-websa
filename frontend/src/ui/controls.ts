@@ -36,13 +36,14 @@ import { parseFreqUnit } from '../core/units';
 import { centerHz, swpCenterHz } from './freqState';
 import { updateInfoBar } from '../render/infobar';
 import { batchRender, requestRender } from '../render/redraw';
-import { getDisplayPowers } from '../dsp/peaks';
+import { getDisplayPowers, getMarkerPowers, isMarkerRelativeDb } from '../dsp/peaks';
+import { clampBin, markerFreqHz } from '../core/markerCommon';
 
 import { normRefWinUser } from './measurePrefs';
-import { switchTraceTab, toggleFreeze, setTraceMode, clearRtaTrace, setTraceAverage, exportActiveTraceCsv, exportPeakListCsv, syncFreezeBtn, syncAvgUI, rememberTraceMode, applyTraceFamilyMode, resetTraceFamilyModes, SDR_DEFAULT_AVG } from './traceOps';
+import { switchTraceTab, toggleFreeze, setTraceMode, clearRtaTrace, setTraceAverage, setTraceAverageDomain, exportActiveTraceCsv, exportPeakListCsv, syncFreezeBtn, syncAvgUI, rememberTraceMode, applyTraceFamilyMode, resetTraceFamilyModes, SDR_DEFAULT_AVG } from './traceOps';
 import { exportSpectrumPng } from './exportImage';
 import { normalizeActiveTrace, resetActiveTraceNormalize, updateNormalizeStatusUI, setNormalizeReferenceWindow } from '../dsp/normalize';
-import { resetTraceAccum } from '../dsp/traces';
+import { clearTraceNormalization, resetTraceAccum } from '../dsp/traces';
 import { togglePeakList, peakThrManual, peakThrAuto, resetPeakThr, initPeakCountUi } from '../render/peaklist';
 import { measToggle, measTab, applyMeasUI, setMeasButtons } from './measure';
 import { measureAmp, clearAmp } from '../meas/amplitude';
@@ -81,9 +82,9 @@ import { resetLimits } from './limits';
 import { applyCenterSpan, applyFullSpan, applyStartStop, markFrequencyDirty, resetFrequencyEditors, resetSpanStepAuto, stepSwpSpan, syncSwpSpanStep, updateCustomSpanStep } from './panels/frequency';
 import { closeDeviceDetail, fillDeviceDetail } from './panels/deviceInfo';
 import { applyPoints, applyRBW, applyVBW, markResolutionDirty, resetResolutionEditors, syncResolutionAvailability, setFrameDetector, setPointsStrategy, setSpurMode, setTraceAlign, setWindow } from './panels/resolution';
-import { applyRta, clearRtaAccum, resetRtaDensityCfg, restoreRtaDensityCfg, rtaSpanFull, rtaSpanStep, setRtaBins, setRtaDensContrast, setRtaDensWidth, setRtaDensLayers, setRtaDensSource, setRtaHalflife, toggleDensitySettings } from './panels/rta';
+import { applyRta, clearRtaAccum, resetRtaAxisTransition, resetRtaDensityCfg, restoreRtaDensityCfg, rtaSpanFull, rtaSpanStep, setRtaBins, setRtaDensContrast, setRtaDensWidth, setRtaDensLayers, setRtaDensSource, setRtaHalflife, toggleDensitySettings } from './panels/rta';
 import { resetAmpIntents } from './ampState';
-import { activeMarkerNextPeakLeft, activeMarkerNextPeakRight, activeMarkerNextValleyLeft, activeMarkerNextValleyRight, activeMarkerPeak, activeMarkerValley, markerToCenter, placeMarkerFromX, selectMarker, syncMarkerTrackingToggle, toggleActiveMarkerTracking, toggleMarkersAll, updateMarkersAllBtn } from './panels/markers';
+import { activeMarkerNextPeakLeft, activeMarkerNextPeakRight, activeMarkerNextValleyLeft, activeMarkerNextValleyRight, activeMarkerPeak, activeMarkerValley, markerToCenter, markerToRefLevel, nudgeActiveMarker, placeMarkerFromX, selectMarker, syncMarkerTrackingToggle, toggleActiveMarkerTracking, toggleMarkersAll, updateMarkersAllBtn } from './panels/markers';
 import { adjustRefLevel, commitLevelOffset, setAmp, setOffset, setRefAuto, setRefClock, setRefLevel, setScale,
   syncRefUI, syncLevelAvailability, resetRefClockIntent, toggleGapFill, toggleRefClkOut,
 } from './panels/refAmp';
@@ -467,12 +468,14 @@ function beginSdrEntry(handoffHz?: number) {
     if (remembered !== null && remembered > 0) {
       sdrCenterHz.set(remembered);           // re-assert: the entry below sends it
     } else {
-      const m = S.markers.find(x => x.enabled && x.freq != null);
+      const active = S.markers.find(x => x.id === S.activeMkrId && x.enabled);
+      const m = active ?? S.markers.find(x => x.enabled);
       // Prefer the last centre confirmed by a SWP-family STATUS: centerHz.get() is refreshed
       // from every STATUS (including SDR ones), so it can still hold the value from before
       // a preset/re-tune when this runs.
       const base = swpCenterHz.get() > 0 ? swpCenterHz.get() : centerHz.get();
-      sdrCenterHz.set((m && m.freq) ? m.freq : base);
+      const mHz = m ? (m.freq !== null && Number.isFinite(m.freq) && m.freq > 0 ? m.freq : markerFreqHz(m.idx)) : 0;
+      sdrCenterHz.set(mHz > 0 ? mHz : base);
     }
   }
   pendingSdrEntryHz = sdrCenterHz.get() > 0 ? sdrCenterHz.get() : null;
@@ -534,11 +537,21 @@ export function syncGraphModeStatus(mode: string, deferSdrEntry = false) {
   }
   resetDisplayRefMode();
   resetTrigger();
+  resetFrequencyEditors();
+  resetResolutionEditors();
+  resetRtaAxisTransition();
+  S.setBadData(false);
   const isRtaLike = mode === 'rta' || mode === 'sdr';
   const isSdr = mode === 'sdr';
+  // A SWP FREQ frame can arrive before the STATUS that confirms the mode.
+  if (hadConfirmedMode && isRtaLike) S.setFreqVersion(-1);
   S.setRtaMode(isRtaLike);
   S.setViewMode(isRtaLike ? 'rta' : 'std');
   S.setSdrMode(isSdr);
+  const activeTrace = S.traces[S.activeTraceIdx];
+  displayUnit.set(!isRtaLike && activeTrace?.isNormalized && activeTrace.reference ? 'dB' : 'dBm');
+  S.setRtaData(null);
+  clearRtaAccum();
   setWfEqualSplit(isSdr);
   if (isSdr) setWaterfall(true);
   applyMeasUI();
@@ -638,7 +651,6 @@ export function syncGraphModeStatus(mode: string, deferSdrEntry = false) {
   if (rtaFrequency) rtaFrequency.style.display = mode === 'rta' ? '' : 'none';
   if (swpFrequency) swpFrequency.style.display = mode === 'std' ? '' : 'none';
   if (sdrSettings) sdrSettings.style.display = isSdr ? '' : 'none';
-  if (isRtaLike) S.resetWaterfall();
   requestRender();
 }
 
@@ -1556,10 +1568,16 @@ function applyPresetSuccess() {
   const of = document.getElementById('input-offset') as HTMLInputElement;
   if (of) of.value = '0';
   const presetTraceMode = currentGraphMode() === 'sdr' ? 'AVERAGE' : 'CLEAR_WRITE';
+  displayUnit.set('dBm');
+  S.setBadData(false);
   S.traces.forEach((t, i) => {
-    t.mode = i === 0 ? presetTraceMode : 'OFF'; t.reference = null; t.isNormalized = false;
-    t.avgSum = null; t.avgCount = 0; t.avgTarget = 16; t.avgTargetRta = SDR_DEFAULT_AVG; t.prevMode = undefined; t.done = false;
+    resetTraceAccum(t);
+    clearTraceNormalization(t);
+    t.mode = i === 0 ? presetTraceMode : 'OFF';
+    t.avgTarget = 16; t.avgTargetRta = SDR_DEFAULT_AVG; t.avgDomain = 'log'; t.prevMode = undefined;
   });
+  S.setSwpPower(null);
+  S.setRtaData(null);
   clearRtaAccum();
   // The trace panel must follow the state back to the factory defaults (reported: after a
   // Preset the panel still showed the last trace's Mode/Avg/Freeze and the Smooth/RefWin
@@ -1579,7 +1597,10 @@ function applyPresetSuccess() {
   const refwinSel = document.getElementById('select-refwin') as HTMLSelectElement | null;
   if (refwinSel) refwinSel.value = '0';
   normRefWinUser.set(0);
-  S.markers.forEach(m => { m.enabled = false; m.mode = 'OFF'; m.tracking = false; });
+  S.markers.forEach((m, i) => {
+    m.enabled = false; m.mode = 'OFF'; m.tracking = false;
+    m.idx = 0; m.freq = null; m.traceId = null; m.refId = i === 0 ? 2 : 1;
+  });
   updateMarkersAllBtn();
   S.setM3dB(null); S.setAmpRes(null); S.setHarm(null); S.setPnmData(null);
   S.setPnmCarAcc(null);
@@ -1696,6 +1717,7 @@ export function bindActions() {
     'set-amp': (el) => setAmp(el as HTMLSelectElement),
     'set-trace-mode': (el) => setTraceMode((el as HTMLSelectElement).value),
     'set-trace-avg': (el) => setTraceAverage(parseInt((el as HTMLSelectElement).value) || 0),
+    'set-trace-avg-domain': (el) => setTraceAverageDomain((el as HTMLSelectElement).value === 'power' ? 'power' : 'log'),
     'export-csv': () => exportActiveTraceCsv(),
     'export-png': () => exportSpectrumPng(),
     'export-peaks-csv': () => exportPeakListCsv(),
@@ -1706,7 +1728,7 @@ export function bindActions() {
     'reset-norm': () => resetActiveTraceNormalize(),
     'clear-trace': () => {
       if (S.rtaMode) { clearRtaTrace(); }
-      else resetTraceAccum(S.traces[S.activeTraceIdx]);
+      else { resetTraceAccum(S.traces[S.activeTraceIdx]); syncAvgUI(); requestRender(); }
     },
     'mkr-peak': () => activeMarkerPeak(),
     'mkr-peak-left': () => activeMarkerNextPeakLeft(),
@@ -1715,6 +1737,7 @@ export function bindActions() {
     'mkr-valley-left': () => activeMarkerNextValleyLeft(),
     'mkr-valley-right': () => activeMarkerNextValleyRight(),
     'mkr-center': () => markerToCenter(),
+    'mkr-ref': () => markerToRefLevel(),
     'peakthr-auto': () => peakThrAuto(),
     'toggle-peaklist': () => togglePeakList(),
     'meas-toggle': () => measToggle(),
@@ -2088,24 +2111,36 @@ function syncCanvasMarkerSelection(): void {
   updateMarkersAllBtn();
 }
 
-function markerDiamondAt(x: number, y: number, canvas: HTMLCanvasElement): S.MarkerState | null {
-  const powers = getDisplayPowers();
-  if (!powers?.length) return null;
-  const rect = canvas.getBoundingClientRect();
-  const style = getComputedStyle(canvas);
-  const sx = Math.max(1, rect.width - 2 * (parseFloat(style.borderLeftWidth) || 0) * getUiScale()) / S.W;
-  const sy = Math.max(1, rect.height - 2 * (parseFloat(style.borderTopWidth) || 0) * getUiScale()) / S.H;
+function markerDiamondAt(
+  x: number, y: number, canvas: HTMLCanvasElement,
+  scaleX?: number, scaleY?: number,
+): S.MarkerState | null {
+  if (S.viewMode === 'harm' || S.viewMode === 'pnm') return null;
+  const pr = plotRectPub();
+  if (x < pr.x - 10 || x > pr.x + pr.w + 10 || y < pr.y - 10 || y > pr.y + pr.h + 10) return null;
+  let sx = scaleX, sy = scaleY;
+  if (sx == null || sy == null) {
+    const rect = canvas.getBoundingClientRect();
+    const style = getComputedStyle(canvas);
+    sx = Math.max(1, rect.width - 2 * (parseFloat(style.borderLeftWidth) || 0) * getUiScale()) / S.W;
+    sy = Math.max(1, rect.height - 2 * (parseFloat(style.borderTopWidth) || 0) * getUiScale()) / S.H;
+  }
   let nearest: S.MarkerState | null = null;
   let distance = Infinity;
   for (const marker of S.markers) {
     if (!marker.enabled || marker.mode === 'OFF') continue;
-    const idx = Math.min(marker.idx, powers.length - 1);
+    const powers = getMarkerPowers(marker);
+    if (!powers?.length) continue;
+    const idx = clampBin(marker.idx, powers.length);
     const power = powers[idx];
     if (!Number.isFinite(power)) continue;
+    const mx = markerX(marker, powers.length);
+    if (mx < pr.x || mx > pr.x + pr.w) continue;
     const valley = idx > 0 && idx < powers.length - 1 && power <= powers[idx - 1] && power <= powers[idx + 1];
     const peak = idx > 0 && idx < powers.length - 1 && power >= powers[idx - 1] && power >= powers[idx + 1];
-    const dx = (x - getX(idx, powers.length)) * sx;
-    const dy = (y - (getY(power) + (valley && !peak ? 15 : -15))) * sy;
+    const my = Math.max(pr.y + 8, Math.min(pr.y + pr.h - 8, getY(power, isMarkerRelativeDb(marker)) + (valley && !peak ? 15 : -15)));
+    const dx = (x - mx) * sx;
+    const dy = (y - my) * sy;
     const d = dx * dx + dy * dy;
     if (Math.abs(dx) <= 9 && Math.abs(dy) <= 9
         && (d < distance || (d === distance && marker.id === S.activeMkrId))) {
@@ -2223,6 +2258,7 @@ export function bindCanvas() {
       cancelSdrLocate(); accept('channel').channel = channel;
       canvas.style.cursor = 'pointer'; return;
     }
+    if (S.viewMode === 'harm' || S.viewMode === 'pnm') return;
     const hit = markerDiamondAt(x, y, canvas);
     const tolerance = 8 * S.W / Math.max(1, canvas.getBoundingClientRect().width);
     const edge = sdr && !e.ctrlKey && !hit ? updateFilterHover(x, y, tolerance) : null;
@@ -2243,28 +2279,31 @@ export function bindCanvas() {
       return;
     }
     if (x < pr.x || x > pr.x + pr.w || y < pr.y || y > pr.y + pr.h) return;
-    const powers = getDisplayPowers();
+    const activePowers = getDisplayPowers();
     setFilterHover(null);
     if (e.ctrlKey || hit || (!sdr && !zoom && !e.shiftKey)) {
       cancelSdrLocate();
       const marker = e.ctrlKey ? S.markers.find(m => m.id === S.activeMkrId) : hit ?? S.markers.find(m => m.id === S.activeMkrId);
-      if (!powers || !marker) return;
+      const markerPowers = getMarkerPowers(marker) ?? activePowers;
+      if (!markerPowers || !marker) return;
       const gesture = accept('marker');
       gesture.marker = marker;
       gesture.markerBefore = { ...marker };
       gesture.activeBefore = S.activeMkrId;
       S.setActiveMkrId(marker.id);
       marker.tracking = false;
-      if (!hit || e.ctrlKey) placeMarkerFromX(x, powers);
-      syncCanvasMarkerSelection();
-      requestRender();
+      batchRender(() => {
+        if (!hit || e.ctrlKey) placeMarkerFromX(x, markerPowers);
+        syncCanvasMarkerSelection();
+        requestRender();
+      }, true);
       return;
     }
     if (sdr) {
       // Freeze a locate candidate for a possible click; ownership is decided by zoom.
       beginSdrLocateClick(x, y, S.W / Math.max(1, canvas.getBoundingClientRect().width));
       accept(zoom ? 'zoom' : 'tune');
-    } else if (powers) {
+    } else if (activePowers) {
       cancelSdrLocate();
       accept(zoom ? 'zoom' : 'jump');
     }
@@ -2288,13 +2327,15 @@ export function bindCanvas() {
       if (gesture.marquee || isMarqueeDrag(dx, dy)) {
         gesture.marquee = true;
         cancelSdrLocate();
-        if (updateMarqueePreview(gesture.x0, x)) requestRender();
+        if (updateMarqueePreview(gesture.x0, x)) batchRender(() => requestRender(), true);
       }
     } else if (gesture.owner === 'marker') {
-      const powers = getDisplayPowers();
+      const powers = getMarkerPowers(gesture.marker) ?? getDisplayPowers();
       if (powers && gesture.moved) {
-        S.setActiveMkrId(gesture.marker!.id);
-        placeMarkerFromX(x, powers);
+        batchRender(() => {
+          S.setActiveMkrId(gesture.marker!.id);
+          placeMarkerFromX(x, powers);
+        }, true);
       }
     } else if (gesture.owner === 'tune' && gesture.moved) {
       cancelSdrLocate();
@@ -2336,21 +2377,25 @@ export function bindCanvas() {
         if (gesture.sdr) tune = raw === null ? null : commitSdrLocateClick(raw);
         else if (gesture.shift) jump = raw;
         else {
-          const powers = getDisplayPowers();
-          if (powers) placeMarkerFromX(x, powers);
+          const active = S.markers.find(m => m.id === S.activeMkrId);
+          const powers = getMarkerPowers(active) ?? getDisplayPowers();
+          if (powers) batchRender(() => placeMarkerFromX(x, powers), true);
         }
       }
     } else if (gesture.owner === 'marker' && gesture.moved) {
-      const powers = getDisplayPowers();
+      const powers = getMarkerPowers(gesture.marker) ?? getDisplayPowers();
       if (powers) {
-        S.setActiveMkrId(gesture.marker!.id);
-        placeMarkerFromX(x, powers);
+        batchRender(() => {
+          S.setActiveMkrId(gesture.marker!.id);
+          placeMarkerFromX(x, powers);
+        }, true);
       }
     } else if (gesture.owner === 'jump' && inside && !gesture.moved) {
       jump = spectrumFreqAtX(x);
     }
     if (gesture.owner === 'tune' && gesture.moved && tune === null) sdrListenHz.reset();
-    cancelSdrCanvasGesture(false);
+    if (gesture.owner === 'marker') batchRender(() => cancelSdrCanvasGesture(false), true);
+    else cancelSdrCanvasGesture(false);
     if (filter !== null) selectSdrIfbw(filter);
     if (tune !== null) { centerTuneRequest = null; requestSdrTune(tune, { followViewport: false }); }
     if (jump !== null) listenAtFreq(jump);
@@ -2358,7 +2403,7 @@ export function bindCanvas() {
 
   // Hover feedback for the axis bands: without a cursor change the handles are invisible, and
   // the bands sit in the margins where nothing else ever happened before.
-  const updateCanvasHover = (x: number, y: number, ctrl: boolean, scale: number) => {
+  const updateCanvasHover = (x: number, y: number, ctrl: boolean, scale: number, scaleX?: number, scaleY?: number) => {
     if (canvasPointerId !== null || axisDragging() || filterDragging()) return;
     const plot = plotRectPub();
     const inSdrPlot = currentGraphMode() === 'sdr' && x >= plot.x && x <= plot.x + plot.w
@@ -2379,7 +2424,7 @@ export function bindCanvas() {
     }
     setSdrHoverFrequency(inSdrPlot ? spectrumFreqAtX(x) : null);
     const tolerance = 8 * scale;
-    const marker = markerDiamondAt(x, y, canvas);
+    const marker = markerDiamondAt(x, y, canvas, scaleX, scaleY);
     const edge = currentGraphMode() === 'sdr' && !marker && !ctrl
       ? updateFilterHover(x, y, tolerance) : null;
     if (marker || ctrl || currentGraphMode() !== 'sdr') setFilterHover(null);
@@ -2422,7 +2467,7 @@ export function bindCanvas() {
     const x = (hoverX - rect.left - borderX) * (S.W / boxX);
     const y = (hoverY - rect.top - borderY) * (S.H / boxY);
     batchRender(() => {
-      updateCanvasHover(x, y, hoverCtrl, S.W / boxX);
+      updateCanvasHover(x, y, hoverCtrl, S.W / boxX, boxX / S.W, boxY / S.H);
       publishCursor(x, y);
     }, true);
   };
@@ -2445,6 +2490,10 @@ export function bindCanvas() {
   // scheduled that paint when the locate/cursor work changed anything.
   let cursorIdx: number | null = null;
   const publishCursor = (x: number, y: number) => {
+    if (S.viewMode === 'harm' || S.viewMode === 'pnm') {
+      if (cursorIdx !== null) { cursorIdx = null; S.setPlotCursorIdx(null); requestRender(); }
+      return;
+    }
     const pr = plotRectPub();
     const powers = getDisplayPowers();
     const inside = x >= pr.x && x <= pr.x + pr.w && y >= pr.y && y <= pr.y + pr.h;
@@ -2559,7 +2608,7 @@ export function bindCanvas() {
     const band = axisBandFor(x, y, pr);
     if (band) {
       cancelSdrLocate();
-      if (isSpectrumZoomOn()) {
+      if (band === 'x' && isSpectrumZoomOn()) {
         resetViewForDeviceGesture();
         syncSpectrumZoomUi();
       }
@@ -2617,9 +2666,35 @@ export function bindCanvas() {
   // Keyboard / trackpad-only operation (no mouse required).
   document.addEventListener('keydown', (e) => {
     if (deviceMode.get() === 'server' || isKeypadOpen()) return;
-    if (currentGraphMode() !== 'sdr' || e.defaultPrevented || e.altKey || e.metaKey || e.isComposing
+    if (e.defaultPrevented || e.altKey || e.metaKey || e.isComposing
         || (e.ctrlKey && e.shiftKey) || canvasPointerId !== null || document.hidden) return;
     const el = document.activeElement as HTMLElement | null;
+    const graphModeNow = currentGraphMode();
+    if (graphModeNow !== 'sdr') {
+      if (S.viewMode === 'harm' || S.viewMode === 'pnm') return;
+      if (el?.closest('input,select,textarea,[contenteditable]:not([contenteditable="false"]),[role="dialog"],.keypad,#zoom-overview-box')) return;
+      if (!e.ctrlKey && !e.shiftKey && (e.key === '1' || e.key === '2' || e.key === '3' || e.key === '4')) {
+        if (!e.repeat) selectMarker(Number(e.key));
+        e.preventDefault(); return;
+      }
+      if (!e.ctrlKey && !e.shiftKey && e.key.toLowerCase() === 'p') {
+        if (!e.repeat) activeMarkerPeak();
+        e.preventDefault(); return;
+      }
+      if (!e.ctrlKey && !e.shiftKey && e.key.toLowerCase() === 'm') {
+        if (!e.repeat) toggleActiveMarkerTracking();
+        e.preventDefault(); return;
+      }
+      if (!e.ctrlKey && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {
+        const active = S.markers.find(m => m.id === S.activeMkrId);
+        if (active?.enabled && active.mode !== 'OFF') {
+          const step = e.shiftKey ? 10 : 1;
+          nudgeActiveMarker(e.key === 'ArrowLeft' ? -step : step);
+          e.preventDefault();
+        }
+      }
+      return;
+    }
     if (e.key === '?' && !e.ctrlKey && !el?.closest('input,select,textarea,[contenteditable]:not([contenteditable="false"])')) {
       if (!e.repeat) toggleSdrHelp();
       e.preventDefault(); return;
@@ -2712,9 +2787,9 @@ function sdrNudgeVolume(dv: number) {
   if (inp) inp.value = String(next);
   applySdrDemod();
 }
-import { plotRect as plotRectPub, nearestIdxAtX, getX, getY } from '../render/plot';
+import { plotRect as plotRectPub, nearestIdxAtX, markerX, getY } from '../render/plot';
 import { exitMeasMode as exitMeasModePub } from './measure';
-import { smoothBins } from './displayState';
+import { displayUnit, smoothBins } from './displayState';
 import { peakListVisible } from './measurePrefs';
 import { spanStepAuto } from './swpState';
 

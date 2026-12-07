@@ -1,6 +1,8 @@
 // Trigger actions: standard mode uses software crossings; RTA uses device capture metadata.
 import * as S from '../core/store';
 import { applyI18n, onLangChange, t } from '../core/i18n';
+import { clampBin } from '../core/markerCommon';
+import { markerTraceIdx } from '../dsp/peaks';
 import { send } from '../core/wsSend';
 import { requestRender } from '../render/redraw';
 import {
@@ -18,11 +20,18 @@ let hitLine = '';
 let armPeak: number | null = null;
 
 /** Threshold helpers read native dBm, before display offsets or trace normalization. */
-function currentPowers(): Float32Array | null {
-  return triggerMode() === 'rta' ? S.rtaData?.spec ?? null : S.traces[S.activeTraceIdx]?.raw ?? null;
+function markerTriggerPowers(marker: S.MarkerState): Float32Array | null {
+  const ti = markerTraceIdx(marker);
+  const trace = S.traces[ti];
+  if (!trace || trace.mode === 'OFF') return null;
+  if (triggerMode() === 'rta') {
+    if (trace.mode === 'VIEW') return S.rtaDisplays[ti] ?? null;
+    return S.rtaData?.spec ?? null;
+  }
+  return trace.raw ?? null;
 }
-function peakOfDisplay(): number | null {
-  const powers = currentPowers();
+function currentPeak(): number | null {
+  const powers: Float32Array | null = triggerMode() === 'rta' ? S.rtaData?.spec ?? null : S.swpPower;
   if (!powers) return null;
   let peak = -Infinity;
   for (const value of powers) if (Number.isFinite(value) && value > peak) peak = value;
@@ -80,7 +89,7 @@ function capture(): void {
   const level = readField('level');
   const edge = readField('edge');
   if (typeof level !== 'number' || typeof edge !== 'string') return;
-  const peak = peakOfDisplay();
+  const peak = currentPeak();
   if (triggerMode() === 'std') {
     commitField('level', level); commitField('edge', edge);
     armSwpTrigger();
@@ -141,11 +150,15 @@ export function initTrigger(): void {
   document.getElementById('btn-trg-free')?.addEventListener('click', freeRun);
   document.getElementById('btn-trg-from-mkr')?.addEventListener('click', () => {
     const marker = S.markers.find((m) => m.id === S.activeMkrId);
-    const powers = currentPowers();
-    if (marker?.enabled && powers && Number.isInteger(marker.idx) && Number.isFinite(powers[marker.idx])) setThreshold(powers[marker.idx]);
+    if (!marker?.enabled || marker.mode === 'OFF') return;
+    const powers = markerTriggerPowers(marker);
+    if (powers && powers.length > 0) {
+      const val = powers[clampBin(marker.idx, powers.length)];
+      if (Number.isFinite(val)) setThreshold(val);
+    }
   });
   document.getElementById('btn-trg-from-peak')?.addEventListener('click', () => {
-    const peak = peakOfDisplay();
+    const peak = currentPeak();
     if (peak !== null) setThreshold(peak - 10);
   });
   window.addEventListener('keydown', (event) => { if (event.key === 'Escape' && phase !== 'free') freeRun(); });
@@ -157,9 +170,10 @@ export function initTrigger(): void {
   });
   onTriggerHit(() => { phase = 'hit'; hitAt = clock(); syncOverlay(); requestRender(); });
   window.setInterval(() => {
+    if (document.hidden) return;
     renderTriggerParameters();
     if (S.trigWaiting && phase === 'free' && triggerMode() === 'rta') { phase = 'waiting'; since = performance.now(); }
-    if (phase !== 'free') { syncOverlay(); requestRender(); }
+    if (phase === 'waiting') { syncOverlay(); requestRender(); }
   }, 1000);
   onLangChange(() => { syncOverlay(); requestRender(); });
   syncTriggerMode(triggerMode());

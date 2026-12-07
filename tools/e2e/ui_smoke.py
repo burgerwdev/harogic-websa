@@ -981,7 +981,6 @@ def main() -> int:
         cursor = page.evaluate("() => document.getElementById('spectrum').style.cursor")
         check('...and the axis cursor is released with it', cursor == '', f'cursor={cursor!r}')
 
-        # Absolute dBm gestures adjust Ref; relative dB gestures adjust the display offset.
         def level_unit() -> str:
             return page.evaluate("() => document.getElementById('spectrum').dataset.levelUnit")
 
@@ -1010,22 +1009,22 @@ def main() -> int:
               and all(command['payload']['ref'] > ref_before for command in ref_drag['commands']),
               f'ref {ref_before:.0f} -> {ref_after:.0f} (band top: {element_at_band("y")!r})')
 
-        # The relative (dB) display pins the top of the graticule to 0, so there is no device
-        # reference on that axis: the same gesture pans the level OFFSET, which is a client-side
-        # display value - applied live and never sent to the device.
         check('the level axis gesture is checked in the relative display',
               display_unit('dB') == 'dB', f'level unit={level_unit()}')
+        def top_db() -> float:
+            return float(page.locator('#info-ref').inner_text().split()[0])
+
+        top_before = top_db()
         offset_before = float(page.input_value('#input-offset') or 0)
         relative_ref = state(args.url)['ref']
-        offset_drag = drag(page, bands['y'], dy=bands['box']['h'] * 0.25, command='SET_REF')
+        relative_drag = drag(page, bands['y'], dy=bands['box']['h'] * 0.25, command='SET_REF')
         page.wait_for_timeout(1000)
-        offset_after = float(page.input_value('#input-offset') or 0)
-        check('in the relative display the same drag pans the level offset',
-              offset_after < offset_before - 1 and not offset_drag['commands']
+        top_after = top_db()
+        check('relative drag raises the local top and preserves external compensation and hardware Ref',
+              top_after > top_before + 1 and not relative_drag['commands']
+              and float(page.input_value('#input-offset') or 0) == offset_before
               and abs(relative_ref - state(args.url)['ref']) < 1,
-              f'offset {offset_before} -> {offset_after}, ref held at {relative_ref:.0f}')
-        page.fill('#input-offset', '0')
-        page.dispatch_event('#input-offset', 'change')
+              f'relative top {top_before} -> {top_after}, hardware Ref {relative_ref:.0f}')
         display_unit('dBm')
         page.wait_for_timeout(500)
 

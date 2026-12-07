@@ -1,4 +1,6 @@
 /** A fixed-coordinate release floor for a numeric raster; never accumulates new hits. */
+const RELEASE_FLOOR = 1e-4;
+
 export class DensityRelease {
 	values = new Float32Array(0);
 	private lastMs = NaN;
@@ -14,18 +16,33 @@ export class DensityRelease {
 		}
 		if (reset || !Number.isFinite(this.lastMs) || !(halflifeSec > 0)) {
 			this.values.fill(0);
-			this.values.set(raw.subarray(first, end), first);
+			if (end > first) this.values.set(raw.subarray(first, end), first);
+			this.first = first;
+			this.end = end;
 		} else {
-			first = Math.min(first, this.first); end = Math.max(end, this.end);
+			const scanFirst = this.end > this.first ? Math.min(first, this.first) : first;
+			const scanEnd = this.end > this.first ? Math.max(end, this.end) : end;
 			const dt = Math.min(2, Math.max(0, (timeMs - this.lastMs) / 1000));
 			const decay = Math.pow(2, -dt / halflifeSec);
-			for (let i = first; i < end; i++) {
-				this.values[i] = Math.max(raw[i], this.values[i] * decay);
+			let nextFirst = scanEnd, nextEnd = scanFirst;
+			for (let i = scanFirst; i < scanEnd; i++) {
+				const decayed = this.values[i] * decay;
+				const v = Math.max(raw[i], decayed > RELEASE_FLOOR ? decayed : 0);
+				this.values[i] = v;
+				if (v > 0) {
+					if (i < nextFirst) nextFirst = i;
+					nextEnd = i + 1;
+				}
 			}
+			this.first = nextFirst < nextEnd ? nextFirst : 0;
+			this.end = nextFirst < nextEnd ? nextEnd : 0;
 		}
-		this.first = first; this.end = end;
 		this.lastMs = timeMs;
 		return this.values;
+	}
+
+	occupiedRange(): { first: number; end: number } {
+		return { first: this.first, end: this.end };
 	}
 
 	clear(): void {

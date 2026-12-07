@@ -17,7 +17,7 @@ it('leaves marker mode and reference menus untouched during spectrum redraws', (
     S.markers[0].enabled = true; S.markers[0].mode = 'NORMAL';
     updateMarkerTable(null);
     const selects = [...document.querySelectorAll('select')];
-    expect(selects).toHaveLength(S.markers.length * 2);
+    expect(selects).toHaveLength(S.markers.length * 3);
     const observer = new MutationObserver(() => {});
     for (const select of selects) observer.observe(select, { attributes: true, subtree: true, childList: true, characterData: true });
     const setters = selects.map(select => vi.spyOn(select, 'value', 'set'));

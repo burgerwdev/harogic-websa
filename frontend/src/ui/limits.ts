@@ -97,12 +97,14 @@ function renderRows(): void {
     });
   });
   host.querySelectorAll<HTMLInputElement>('.limit-level').forEach((el, i) => {
+    const point = S.limits.points[i];
     el.addEventListener('change', () => {
       const v = parseFloat(el.value);
-      if (Number.isFinite(v)) S.limits.points[i].level = fromDisplayLevel(v);
+      if (Number.isFinite(v)) point.level = fromDisplayLevel(v);
       save();
       refreshLimitVerdict();
     });
+    el.addEventListener('blur', () => { el.value = toDisplayLevel(point.level).toFixed(1); });
   });
   host.querySelectorAll<HTMLButtonElement>('.limit-del').forEach((el) => {
     el.addEventListener('click', () => {
@@ -124,10 +126,12 @@ export function refreshLimitVerdict(): void {
   requestRender();
 }
 
-/** Re-render the point rows after a unit change (levels stay stored in dBm). */
 export function refreshLimitUnits(): void {
-  renderRows();
-  refreshLimitVerdict();
+  document.querySelectorAll<HTMLInputElement>('#limit-rows .limit-level').forEach((input, i) => {
+    if (input !== document.activeElement) input.value = toDisplayLevel(S.limits.points[i].level).toFixed(1);
+    const unit = input.nextElementSibling;
+    if (unit) unit.textContent = S.levelUnit;
+  });
 }
 
 export function exportLimitCsv(): void {

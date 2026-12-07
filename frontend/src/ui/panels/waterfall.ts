@@ -276,19 +276,23 @@ export function bindSweepEditor() {
 }
 
 export function setSweepSpeed() {
-  if (S.sdrMode) return;
+  if (S.sdrMode || S.viewMode === 'harm' || S.viewMode === 'pnm') return;
   const [select, input] = sweepElements();
   const mode = Number(select?.value ?? 0);
   if (!Number.isInteger(mode) || mode < 0 || mode > 8) return;
   const raw = Number(input?.value ?? 0);
   const minimum = mode === 7 ? 0.001 : 1;
   const time = mode >= 6 ? Math.max(minimum, Number.isFinite(raw) ? raw : minimum) : 0;
+  const reqId = `${sweepPrefix}${++sweepSequence}`;
+  if (!send({ cmd: 'SET_SWEEP', mode, ...(mode >= 6 ? { time } : {}), request_id: reqId })) {
+    syncSweepInput();
+    return;
+  }
   sweepMode = S.rtaMode ? 'rta' : 'std';
-  sweepRequest = `${sweepPrefix}${++sweepSequence}`;
+  sweepRequest = reqId;
   sweep.set({ mode, time });
   for (const el of [select, input]) if (el) delete el.dataset.edited;
   syncSweepInput();
-  send({ cmd: 'SET_SWEEP', mode, ...(mode >= 6 ? { time } : {}), request_id: sweepRequest });
 }
 
 export function syncSweepInput() {
