@@ -4,6 +4,8 @@
 
 [简体中文](README.zh-CN.md) · [Documentation](docs/en/INDEX.md) · [Build and contribute](docs/en/DEVELOPMENT.md)
 
+> **Desktop download** — [Harogic WebSA Desktop](https://github.com/burgerwdev/harogic-websa-desktop) provides prebuilt desktop applications with bundled runtimes and decoders for macOS (Apple Silicon), Linux (x86_64 / ARM64), and Windows (x64). No compilation required. [Download the latest release →](https://github.com/burgerwdev/harogic-websa-desktop/releases/latest)
+
 ![WebSA spectrum analyzer](screenshots/main_dark.png)
 
 WebSA combines a native Rust acquisition/DSP service, a C++ adapter for the HAROGIC SDK,

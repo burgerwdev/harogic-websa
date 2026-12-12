@@ -4,6 +4,8 @@
 
 [English](README.md) · [文档目录](docs/zh-CN/INDEX.md) · [构建与贡献](docs/zh-CN/DEVELOPMENT.md)
 
+> **桌面版下载** — [Harogic WebSA Desktop](https://github.com/burgerwdev/harogic-websa-desktop) 提供集成运行环境和解码器的预编译桌面应用，支持 macOS（Apple Silicon）、Linux（x86_64 / ARM64）和 Windows（x64），无需自行编译。[下载最新版本 →](https://github.com/burgerwdev/harogic-websa-desktop/releases/latest)
+
 ![WebSA 频谱分析仪](screenshots/main_zh.png)
 
 WebSA 由原生 Rust 采集／DSP 服务、连接 HAROGIC SDK 的 C++ 适配器及 TypeScript 浏览器界面组成。
